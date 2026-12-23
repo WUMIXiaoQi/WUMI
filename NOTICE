@@ -1,0 +1,13 @@
+WUMI 5.2 特别版
+Copyright (c) 2026 WUMIXiaoQi
+
+This repository is a modified derivative of AutoHunter:
+  AutoHunter — AI 自主漏洞挖掘平台
+  Copyright (c) 2026 StanleyNull
+  https://github.com/StanleyNull/AutoHunter
+
+Modifications include the WUMI unified hub, dual-mode doctrine,
+pre-delivery acceptance checks, traffic observation, stateful resume,
+frontier re-testing, enterprise harness and stability improvements.
+
+See LICENSE and LICENSE-ARTEX for license terms.
