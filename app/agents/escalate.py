@@ -120,7 +120,13 @@ class EscalateHunter:
                     args = json.loads(tc.function.arguments or "{}")
                 except json.JSONDecodeError:
                     args = {}
-                result = self._dispatch(tc.function.name, args)
+                # 工具执行异常也要落一条 tool 响应：保证 assistant.tool_calls ↔ tool 配对完整，
+                # 且异常不冒泡打断整个升级 agent（与 worker 一致的续跑健壮性）。
+                try:
+                    result = self._dispatch(tc.function.name, args)
+                except Exception as e:
+                    result = {"ok": False, "error": f"工具执行异常: {type(e).__name__}: {e}"}
+                    self._emit("escalate_error", error=str(e))
                 messages.append({"role": "tool", "tool_call_id": tc.id,
                                  "content": json.dumps(result, ensure_ascii=False),
                                  "_round": rounds, "_tool": tc.function.name})
@@ -144,14 +150,21 @@ class EscalateHunter:
             return self.executor.http_request(
                 url=url, method=args.get("method", "GET"),
                 headers=args.get("headers"), data=args.get("data"),
-                json_body=args.get("json_body"), follow_redirects=args.get("follow_redirects", False),
+                json_body=args.get("json_body"), files=args.get("files"),
+                follow_redirects=args.get("follow_redirects", False),
+                confirm_destructive=args.get("confirm_destructive", False),
+                confirm_reason=args.get("confirm_reason") or "",
             )
         if name == "run_shell":
             command = args.get("command")
             if not command:
                 return {"ok": False, "error": "run_shell 缺少 command"}
             self._emit("escalate_shell", command=str(args.get("command", ""))[:160])
-            return self.executor.run_shell(command, timeout=args.get("timeout"))
+            return self.executor.run_shell(
+                command, timeout=args.get("timeout"),
+                confirm_destructive=args.get("confirm_destructive", False),
+                confirm_reason=args.get("confirm_reason") or "",
+            )
         if name == "session_set":
             self._emit("escalate_session",
                        has_cookies=bool(args.get("cookies")), has_headers=bool(args.get("headers")))

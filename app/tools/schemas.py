@@ -10,7 +10,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "http_request",
-            "description": "发一个 HTTP 请求并返回完整的请求包、响应包、状态码、响应头和响应体。挖洞取证的首选工具。会自动携带并吸收 Cookie（含整条重定向链每一跳的 Set-Cookie），登录后深挖无需每次手拼凭证。【登录/CAS/SSO 场景】务必把 follow_redirects 设为 true：一次 POST 账号密码即可自动走完 302 连环跳（lt→CASTGC→ST ticket→JSESSIONID），返回里的 redirect_chain/final_url 可看清跳到哪、是否登录成功；别再手动一跳跳拼 ticket。",
+            "description": "发一个 HTTP 请求并返回完整的请求包，以及状态码、响应头和响应体。挖洞取证的首选工具。默认带 Chrome UA。会按域携带并吸收 Cookie（含重定向链每一跳），登录后深挖无需每次手拼凭证。headers 里的 Cookie 只覆盖同名，不会清空其它会话 cookie。【登录/CAS/SSO】follow_redirects=true。【上传】用 files 发 multipart，不要手拼 boundary。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -19,7 +19,13 @@ TOOL_SCHEMAS = [
                     "headers": {"type": "object", "description": "请求头键值对", "additionalProperties": {"type": "string"}},
                     "data": {"type": "string", "description": "请求体原始字符串（如表单 a=1&b=2）"},
                     "json_body": {"type": "object", "description": "JSON 请求体（与 data 二选一）"},
+                    "files": {
+                        "type": "object",
+                        "description": "multipart 上传。如 {\"file\":{\"filename\":\"t.txt\",\"content\":\"hello\",\"content_type\":\"text/plain\"}}，或 {\"file\":\"@相对工作目录的文件\"}。与 json_body 互斥，可与 data 表单字段并存。",
+                    },
                     "follow_redirects": {"type": "boolean", "default": False, "description": "是否自动跟随 302/301 跳转。登录/CAS/SSO 走通登录链必须设 true（自动带齐每跳 Cookie）。仅想看单跳 302 目标时才用 false。"},
+                    "confirm_destructive": {"type": "boolean", "default": False, "description": "疑似删库/清缓存/覆盖文件时会先暂停让你反思。确认无害后再设 true。"},
+                    "confirm_reason": {"type": "string", "description": "确认时必填：为何无害（SRC_TEST_/ROLLBACK/只证明接口存在）。"},
                 },
                 "required": ["url"],
             },
@@ -35,6 +41,8 @@ TOOL_SCHEMAS = [
                 "properties": {
                     "command": {"type": "string", "description": "要执行的完整命令"},
                     "timeout": {"type": "integer", "description": "超时秒数，默认 120"},
+                    "confirm_destructive": {"type": "boolean", "default": False, "description": "疑似删库/清缓存/覆盖文件时会先暂停让你反思。确认无害后再设 true。"},
+                    "confirm_reason": {"type": "string", "description": "确认时必填：为何无害（SRC_TEST_/ROLLBACK/只证明接口存在）。"},
                 },
                 "required": ["command"],
             },
@@ -57,6 +65,21 @@ TOOL_SCHEMAS = [
                     },
                 },
                 "required": ["value"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "eval_javascript",
+            "description": "在容器 node 里执行 JS，用于登录页 AES/RSA/SM2 加密、签名计算。把加密函数和密钥拼进 code，console.log 输出密文。没有 DOM。算出后用 http_request POST。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string", "description": "完整 JS，结果必须 console.log 出来"},
+                    "timeout": {"type": "integer", "description": "超时秒数，默认 8，最大 20"},
+                },
+                "required": ["code"],
             },
         },
     },
@@ -87,11 +110,11 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "fofa_lookup",
-            "description": "只读 FOFA 测绘：①确认目标归属(org/备案/证书)把 owner 填准；②查同 IP/同域开放的端口服务找隐藏攻击面。仅查 FOFA 不碰目标。拿裸 IP/确认不了归属时尤其有用。",
+            "description": "只读资产测绘（走任务所选引擎 FOFA/Quake/Hunter/…，统一用 FOFA 语法书写、自动翻译）：①确认目标归属(org/备案/证书)把 owner 填准；②查同 IP/同域开放的端口服务找隐藏攻击面。只测绘不碰目标。拿裸 IP/确认不了归属时尤其有用。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": 'FOFA 语法，如 ip="1.2.3.4" / host="example.com" / domain="x.com"'},
+                    "query": {"type": "string", "description": 'FOFA 语法（非 FOFA 引擎自动翻译），如 ip="1.2.3.4" / host="example.com" / domain="x.com"'},
                     "size": {"type": "integer", "description": "返回样本数，默认 10，最大 30", "default": 10},
                 },
                 "required": ["query"],
@@ -288,7 +311,7 @@ SESSION_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "session_set",
-            "description": "登记已拿到的登录态(cookie 或鉴权头如 Authorization: Bearer xxx)，登记后所有 http_request 自动携带、且自动吸收响应 Set-Cookie。登录成功后先用它固化登录态，再带着登录态深挖受限接口、后台功能、枚举越权对象——只登录成功不算洞。",
+            "description": "登记已拿到的登录态(cookie 或鉴权头如 Authorization: Bearer xxx)，登记后所有 http_request 自动携带、且自动吸收响应 Set-Cookie。用泄露/用户凭证登录成功后，务必先用它固化登录态，再带着登录态深挖受限接口、后台功能、枚举越权对象——只登录成功不算洞。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -318,6 +341,19 @@ SESSION_TOOL_SCHEMAS = [
                     "notes": {"type": "string", "description": "工作笔记内容。建议分块写：【已发现】端点/凭据/token/cookie；【已试失败】方向+原因；【当前突破口】；【下一步】计划。控制在 1500 字内。"},
                 },
                 "required": ["notes"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rotate_proxy",
+            "description": "切换出口 IP（代理池）。仅当判定被 WAF 封当前出口时调用：整站持续 403/429、换路径换 payload 都无效、且页面有明确 WAF 指纹（先用 suggest_waf_bypass 看过）。调用后出口立即更换、会话 cookie 保留，再用 http_request 重发。普通 403（路径不对、缺权限、英文 Forbidden）不要调。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reason": {"type": "string", "description": "为什么要换 IP，例如「整站 403 且响应体是 Cloudflare 拦截页」"},
+                },
             },
         },
     },
@@ -356,12 +392,13 @@ KILLSWEEP_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "fofa_search",
-            "description": "用 FOFA 语法圈定同款系统并统计规模。返回命中总量(size)和样本资产列表（host/title/org）。",
+            "description": "用 FOFA 语法圈定同款系统并统计规模（走任务所选测绘引擎，查询按该引擎官网语法原样发送）。先 count_only 看命中量，确认后再取样本。FOFA 通杀查询使用全量库。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "FOFA 查询语法，如 title=\"XX系统\" || body=\"特征字符串\""},
+                    "query": {"type": "string", "description": "FOFA 查询语法。优先 icon_hash、cert、独特 title，不要用 login/后台/Error 这类泛词。"},
                     "edu_only": {"type": "boolean", "description": "是否只统计教育行业(自动叠加 .edu.cn/教育 org 限定)，默认 false 即全网", "default": False},
+                    "count_only": {"type": "boolean", "description": "只验证语法和命中总量，不返回样本。第一条查询必须为 true。", "default": False},
                 },
                 "required": ["query"],
             },
@@ -380,7 +417,10 @@ KILLSWEEP_TOOL_SCHEMAS = [
                     "headers": {"type": "object", "additionalProperties": {"type": "string"}},
                     "data": {"type": "string"},
                     "json_body": {"type": "object"},
+                    "files": {"type": "object", "description": "multipart 上传字段"},
                     "follow_redirects": {"type": "boolean", "default": False, "description": "登录/CAS/SSO 走登录链必须设 true（自动带齐每跳 Cookie）。"},
+                    "confirm_destructive": {"type": "boolean", "default": False, "description": "疑似破坏性操作会先暂停反思。确认无害后再设 true。"},
+                    "confirm_reason": {"type": "string", "description": "确认时必填：为何无害。"},
                 },
                 "required": ["url"],
             },
@@ -396,6 +436,8 @@ KILLSWEEP_TOOL_SCHEMAS = [
                 "properties": {
                     "command": {"type": "string"},
                     "timeout": {"type": "integer"},
+                    "confirm_destructive": {"type": "boolean", "default": False, "description": "疑似破坏性操作会先暂停反思。确认无害后再设 true。"},
+                    "confirm_reason": {"type": "string", "description": "确认时必填：为何无害。"},
                 },
                 "required": ["command"],
             },
@@ -417,8 +459,8 @@ KILLSWEEP_TOOL_SCHEMAS = [
                     "fingerprint": {"type": "string", "description": "指纹依据：用了哪些 title/body/server/favicon 特征"},
                     "asset_count": {"type": "integer", "description": "全网同款资产规模(FOFA size)"},
                     "edu_count": {"type": "integer", "description": "教育行业同款规模"},
-                    "verified_url": {"type": "string", "description": "实际打的那个同款站点 URL（验证成功才填）"},
-                    "verified": {"type": "boolean", "description": "是否打了1个同款站点并实证同样中招"},
+                    "verified_url": {"type": "string", "description": "代表性的一个已验证同款站点 URL；实打成功的每个站点都要列进 affected_table 并标 status=verified，这里填其中一个即可"},
+                    "verified": {"type": "boolean", "description": "是否至少打通 1 个同款站点并实证同样中招（打通多个时也为 true）"},
                     "affected_table": {
                         "type": "array",
                         "description": "通杀影响明细表：每行是一个学校/单位与对应通杀洞，后端会写入查重库，避免后续重复报同一通杀洞。",
@@ -430,7 +472,7 @@ KILLSWEEP_TOOL_SCHEMAS = [
                                 "host": {"type": "string", "description": "归一化 host，可不填，后端会补"},
                                 "title": {"type": "string", "description": "站点标题"},
                                 "vuln_title": {"type": "string", "description": "该学校对应的通杀漏洞标题"},
-                                "status": {"type": "string", "enum": ["verified", "candidate"], "description": "verified=已打1个验证成功；candidate=FOFA圈定同款候选"},
+                                "status": {"type": "string", "enum": ["verified", "candidate"], "description": "verified=已实打复现成功的同款站点（可有多个）；candidate=FOFA圈定同款候选"},
                                 "evidence": {"type": "string", "description": "证据/依据，如 FOFA命中、标题特征、验证响应摘要"},
                             },
                             "required": ["school", "url", "vuln_title", "status"],
@@ -459,7 +501,10 @@ ESCALATE_TOOL_SCHEMAS = [
                     "headers": {"type": "object", "additionalProperties": {"type": "string"}},
                     "data": {"type": "string"},
                     "json_body": {"type": "object"},
+                    "files": {"type": "object", "description": "multipart 上传字段"},
                     "follow_redirects": {"type": "boolean", "default": False, "description": "登录/CAS/SSO 走登录链必须设 true（自动带齐每跳 Cookie）。"},
+                    "confirm_destructive": {"type": "boolean", "default": False, "description": "疑似破坏性操作会先暂停反思。确认无害后再设 true。"},
+                    "confirm_reason": {"type": "string", "description": "确认时必填：为何无害。"},
                 },
                 "required": ["url"],
             },
@@ -475,6 +520,8 @@ ESCALATE_TOOL_SCHEMAS = [
                 "properties": {
                     "command": {"type": "string"},
                     "timeout": {"type": "integer"},
+                    "confirm_destructive": {"type": "boolean", "default": False, "description": "疑似破坏性操作会先暂停反思。确认无害后再设 true。"},
+                    "confirm_reason": {"type": "string", "description": "确认时必填：为何无害。"},
                 },
                 "required": ["command"],
             },
@@ -509,7 +556,7 @@ ESCALATE_TOOL_SCHEMAS = [
                     "poc": {"type": "string", "description": "完整可复现 PoC（含关键 curl/请求）"},
                     "raw_request": {"type": "string", "description": "关键升级步骤的原始请求"},
                     "raw_response": {"type": "string", "description": "证明升级成功的原始响应（真实成功证据）"},
-                    "affected_scope": {"type": "string", "description": "量化影响面，如『大量用户/全部账号可被接管』"},
+                    "affected_scope": {"type": "string", "description": "量化影响面，如『2230 名教师+全部学生可被接管』"},
                     "impact_count": {"type": "integer", "description": "可量化的受影响对象数量（遍历/接管规模），无则填 0"},
                 },
                 "required": ["vuln_type", "title", "severity", "description", "poc", "raw_response"],
@@ -607,7 +654,6 @@ TOOL_SCHEMAS = _compact_descriptions(TOOL_SCHEMAS)
 JS_ANALYZER_TOOL_SCHEMAS = _compact_descriptions(JS_ANALYZER_TOOL_SCHEMAS)
 SESSION_TOOL_SCHEMAS = _compact_descriptions(SESSION_TOOL_SCHEMAS)
 # 向后兼容别名（历史命名，全模式已可用）。
-ENTERPRISE_SESSION_TOOL_SCHEMAS = SESSION_TOOL_SCHEMAS
 REVIEWER_TOOL_SCHEMAS = _compact_descriptions(REVIEWER_TOOL_SCHEMAS)
 KILLSWEEP_TOOL_SCHEMAS = _compact_descriptions(KILLSWEEP_TOOL_SCHEMAS)
 ESCALATE_TOOL_SCHEMAS = _compact_descriptions(ESCALATE_TOOL_SCHEMAS)

@@ -29,6 +29,9 @@ class LLMConfig(BaseModel):
     api_key: str = os.environ.get("LLM_API_KEY", "")
     model: str = os.environ.get("LLM_MODEL", "deepseek-chat")
     temperature: float = float(os.environ.get("LLM_TEMPERATURE", "0.3"))
+    protocol: str = os.environ.get("LLM_PROTOCOL", "auto")
+    weight: int = int(os.environ.get("LLM_WEIGHT", "1"))
+    enabled: bool = True
 
 
 class WorkerConfig(BaseModel):
@@ -65,6 +68,17 @@ class WorkerConfig(BaseModel):
     prompt_version: str = os.environ.get("WORKER_PROMPT_VERSION", "legacy")
     # 工作目录根
     work_root: str = os.environ.get("WORKER_WORK_ROOT", "/tmp/autohunter/work")
+    # 工作目录自动清理：超过此天数未修改的目标目录将被删除（0=不清理）
+    work_retention_days: int = int(os.environ.get("WORKER_WORK_RETENTION_DAYS", "7"))
+    # 自动清理检查间隔（小时）
+    work_cleanup_interval_hours: int = int(os.environ.get("WORKER_WORK_CLEANUP_INTERVAL_HOURS", "6"))
+    # 容器内 /tmp。下载物不在 work_root 里，工作目录清理管不到。
+    tmp_root: str = os.environ.get("WORKER_TMP_ROOT", "/tmp")
+    # 超过此天数未活动的条目删除（0=不按天数清，只看上限）
+    tmp_retention_days: int = int(os.environ.get("WORKER_TMP_RETENTION_DAYS", "2"))
+    # 总量上限（GB）。超过时按最旧优先删到阈值以下（0=不按上限清）
+    tmp_max_gb: float = float(os.environ.get("WORKER_TMP_MAX_GB", "4"))
+    tmp_cleanup_interval_hours: int = int(os.environ.get("WORKER_TMP_CLEANUP_INTERVAL_HOURS", "6"))
 
     def rounds_for(self, src_type: str | None) -> tuple[int, int]:
         """按 src_type 返回 (max_rounds, soft_rounds)。企业模式给更大深挖预算。"""

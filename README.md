@@ -4,11 +4,35 @@
 [![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![Vue](https://img.shields.io/badge/Frontend-Vue%203-42b883?logo=vuedotjs&logoColor=white)](https://vuejs.org/)
 [![License](https://img.shields.io/badge/License-CC%20BY--NC%204.0-lightgrey)](LICENSE)
-[![Based on AutoHunter](https://img.shields.io/badge/Based%20on-AutoHunter-blue)](https://github.com/StanleyNull/AutoHunter)
+[![Based on AutoHunter](https://img.shields.io/badge/Based%20on-AutoHunter-1c12213-blue)](https://github.com/StanleyNull/AutoHunter)
 
 **AI 自主漏洞挖掘 · 多 Agent 协同 · 全时段自动作业 · 双模式准则引擎**
 
 > 仅用于已获明确授权的安全测试与研究。请遵守当地法律法规与目标授权范围。
+
+> [!WARNING]
+> **只测已经书面授权的目标。** 本工具采用 Apache License 2.0，未授权使用的后果由使用者承担。
+> 删除操作有限制，但模型仍可能在个别情况下改动或删除少量数据。使用即表示你了解并自行承担后果。问题请提 Issue。
+
+> [!NOTE]
+> 🌱 抛砖引玉，欢迎 Star / Issue / 二次开发。
+
+---
+
+## 目录
+
+- [这是什么](#这是什么)
+- [功能亮点](#功能亮点)
+- [快速开始](#快速开始)
+- [创建任务](#创建任务)
+- [必填与推荐配置](#必填与推荐配置)
+- [运维与长期运行](#运维与长期运行)
+- [注意事项与避坑](#注意事项与避坑)
+- [技术栈](#技术栈)
+- [贡献与反馈](#贡献与反馈)
+- [贡献者](#贡献者)
+- [如何成为 Contributor](CONTRIBUTORS.md)
+- [许可协议](#许可协议)
 
 ---
 
@@ -85,7 +109,8 @@ bash scripts/install.sh # 或：bash scripts/deploy.sh build
 4. 需要反溯源出口时，在 `.env` 配置 `WUMI_ACTIVE_PROXY` 后重启服务；
 5. 回到中枢，顶部就绪指数与通道状态会自动同步。
 
----
+<details>
+<summary><b>🔧 手动部署（不用 install.sh）</b></summary>
 
 ## 核心能力
 
@@ -230,11 +255,11 @@ python -m compileall -q app run_wumi.py
 
 测试通过 `tests/conftest.py` 自动使用独立临时库，不触碰 `data/` 真实数据。
 
----
+**备份 / 迁移**：设置页「数据备份」可导出一致的 SQLite 快照（可选打包工作目录）并上传恢复，这是主路径。服务器默认不自动堆快照；若点「在服务器覆盖留一份」，只覆盖 `data/backups/autohunter-latest.db.gz` 这一份，空间不够会拒绝以免把库盘写满。不要用 `cp autohunter.db` 当备份——WAL 模式下直接拷文件很容易拷到半截库。
 
 ## 开源说明与致谢
 
-- 本项目基于 [StanleyNull/AutoHunter](https://github.com/StanleyNull/AutoHunter) 二次开发，保留原作者的版权与署名（StanleyNull）。
+- 本项目基于 [StanleyNull/AutoHunter](https://github.com/StanleyNull/AutoHunter) 二次开发（已同步上游 `1c12213`，2026-12-01），保留原作者的版权与署名（StanleyNull）。
 - WUMI 5.2 特别版在原有核心之上，新增/重做了统一中枢、双模式准则体系、交付前校准、流量观测、事实与续跑记忆、前沿续测、企业 Harness、参数矩阵、否定复核与稳定性增强等能力。
 - 许可协议：请遵守随仓库提供的 [`LICENSE`](LICENSE)（CC BY-NC 4.0，非商业）与 [`LICENSE-ARTEX`](LICENSE-ARTEX)（AGPL-3.0）；相关署名见 [`NOTICE`](NOTICE)。
 - 欢迎在保留版权与许可声明的前提下 Fork、提交 Issue / PR 一起完善。

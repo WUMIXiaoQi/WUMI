@@ -49,7 +49,7 @@ class Task(Base):
     name: Mapped[str] = mapped_column(String(200))
     src_type: Mapped[str] = mapped_column(String(20), default="edusrc")
     vuln_types: Mapped[list] = mapped_column(JSON, default=list)        # 选定漏洞类型
-    src_rules: Mapped[str] = mapped_column(Text, default="")            # SRC 规则全文（审核用）
+    src_rules: Mapped[str] = mapped_column(Text, default="")            # 任务附加 SRC 规则（叠加内置标准，不替换）
     target_source: Mapped[str] = mapped_column(String(20), default="fofa")  # fofa / manual / both / site
     fofa_query: Mapped[str] = mapped_column(Text, default="")
     manual_targets: Mapped[list] = mapped_column(JSON, default=list)
@@ -59,10 +59,15 @@ class Task(Base):
     fofa_config: Mapped[dict] = mapped_column(JSON, default=dict)       # keys/max_pages/page_size/cursor
     engine: Mapped[str] = mapped_column(String(20), default="")         # 搜索引擎：fofa/quake/hunter/zoomeye/shodan/censys
     concurrency: Mapped[int] = mapped_column(Integer, default=3)
+    deepen_cap: Mapped[int] = mapped_column(Integer, default=2)         # 自动回炉截止次数；人工深挖可继续
+    auto_killsweep: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)  # 复审通过后是否自动开通杀
     # created / running / paused / stopped / idle
     status: Mapped[str] = mapped_column(String(20), default="created")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
+    is_top: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
+    # token / 测绘调用累计：内存实时 + 这里落库，任务结束或重启后还能看。
+    runtime_stats: Mapped[dict] = mapped_column(JSON, default=dict)
 
     targets: Mapped[list["Target"]] = relationship(back_populates="task", cascade="all, delete-orphan")
 
@@ -93,6 +98,9 @@ class Target(Base):
     status: Mapped[str] = mapped_column(String(20), default="queued", index=True)
     verdict: Mapped[str] = mapped_column(String(20), default="")       # found / no_vuln / error
     retry_count: Mapped[int] = mapped_column(Integer, default=0)
+    # 派发前临时 5xx 与 worker 重试分开计；冷却时间入库，重启不丢。
+    prefilter_fail_count: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
+    prefilter_retry_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     # 硬骨头库：仅记录终态 dead/skipped 的原因，便于审计与回捞
     dead_reason: Mapped[str] = mapped_column(String(300), default="")
     # 非终态最近错误：临时 LLM/网络/恢复回队等，不再污染 dead_reason
@@ -112,6 +120,8 @@ class Target(Base):
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
+    # 用户置顶标记：全局资产（硬骨头）库列表中置顶行优先展示（is_top DESC 排序）。
+    is_top: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
 
     task: Mapped["Task"] = relationship(back_populates="targets")
     findings: Mapped[list["Finding"]] = relationship(back_populates="target", cascade="all, delete-orphan")
@@ -149,9 +159,14 @@ class Finding(Base):
     assistant_messages: Mapped[list] = mapped_column(JSON, default=list)
     self_check: Mapped[dict] = mapped_column(JSON, default=dict)
     dedup_key: Mapped[str] = mapped_column(String(128), default="", index=True)  # 漏洞级去重
+    # 端点池归因：submit 当时实际打出该洞的模型（单端点模式也会记录）
+    llm_model: Mapped[str] = mapped_column(String(200), default="")
+    llm_base_url: Mapped[str] = mapped_column(String(300), default="")
     # pending_review / reviewed
     status: Mapped[str] = mapped_column(String(20), default="pending_review", index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    # 用户置顶标记：全局漏洞库列表中置顶行优先展示（is_top DESC 排序）。
+    is_top: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
 
     target: Mapped["Target"] = relationship(back_populates="findings")
     review: Mapped["Review | None"] = relationship(back_populates="finding", uselist=False, cascade="all, delete-orphan")
@@ -221,7 +236,7 @@ class Killsweep(Base):
     # 既用于前端展示，也会进入 worker 查重上下文，避免同学校同通杀洞反复提交。
     affected_table: Mapped[list] = mapped_column(JSON, default=list)
     notes: Mapped[str] = mapped_column(Text, default="")                 # 分析结论/批量建议
-    # analyzing / done / failed
+    # analyzing / done / failed / cancelled / invalid
     status: Mapped[str] = mapped_column(String(20), default="analyzing", index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
@@ -284,4 +299,6 @@ class SystemSettings(Base):
     fofa: Mapped[dict] = mapped_column(JSON, default=dict)      # key/max_pages/page_size/default_intent_mode
     engines: Mapped[dict] = mapped_column(JSON, default=dict)   # {engine_name: {key, base_url, ...}}
     defaults: Mapped[dict] = mapped_column(JSON, default=dict)  # concurrency/skip_score_threshold/engine
+    ui: Mapped[dict] = mapped_column(JSON, default=dict)        # 外观：主题色 / 背景图元数据
+    proxy: Mapped[dict] = mapped_column(JSON, default=dict)     # 代理池：enabled/proxies[]
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now, onupdate=_now)

@@ -1,16 +1,20 @@
 """API 请求/响应 DTO。"""
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
 
 class ModelConfigDTO(BaseModel):
+    inherit_global: Optional[bool] = None
     base_url: str = "https://api.deepseek.com/v1"
     api_key: str = ""
     model: str = "deepseek-chat"
+    protocol: str = "auto"
     prompt_version: str = ""
+    # 任务级端点池：非空时覆盖单端点字段，走池化调度
+    providers: Optional[list[dict[str, Any]]] = None
 
 
 class FofaConfigDTO(BaseModel):
@@ -35,6 +39,7 @@ class AuthBindingDTO(BaseModel):
     password: str = ""
     cookie: str = ""
     authorization: str = ""
+    headers: str = ""
     login_url: str = ""
     raw: str = ""
     note: str = ""
@@ -54,13 +59,25 @@ class CreateTaskRequest(BaseModel):
     fofa_config: FofaConfigDTO = Field(default_factory=FofaConfigDTO)
     engine_config: EngineConfigDTO = Field(default_factory=EngineConfigDTO)  # 引擎 Key/URL
     concurrency: int = 3
+    deepen_cap: int = 2
+    auto_killsweep: bool = True
 
 
 class PartialModelConfigDTO(BaseModel):
+    inherit_global: Optional[bool] = None
     base_url: Optional[str] = None
     api_key: Optional[str] = None
     model: Optional[str] = None
+    protocol: Optional[str] = None
     prompt_version: Optional[str] = None
+    providers: Optional[list[dict[str, Any]]] = None
+
+
+class TaskModelsProbeRequest(BaseModel):
+    base_url: Optional[str] = None
+    api_key: Optional[str] = None
+    key_ref: Optional[str] = None
+    protocol: Optional[str] = None
 
 
 class PartialFofaConfigDTO(BaseModel):
@@ -91,6 +108,13 @@ class UpdateTaskRequest(BaseModel):
     fofa_config: Optional[PartialFofaConfigDTO] = None
     engine_config: Optional[PartialEngineConfigDTO] = None
     concurrency: Optional[int] = None
+    deepen_cap: Optional[int] = None
+    auto_killsweep: Optional[bool] = None
+
+
+class DirectiveRequest(BaseModel):
+    """向运行中 worker 注入的人工实时指令。"""
+    directive: str = Field(..., min_length=1, max_length=2000)
 
 
 class TaskStats(BaseModel):
@@ -109,6 +133,10 @@ class TaskStats(BaseModel):
     submit_ready: int = 0
     rejected: int = 0
     archived: int = 0
+    archived_write: int = 0
+    hosts_total: int = 0
+    hosts_checked: int = 0
+    checked: int = 0
 
 
 class TaskResponse(BaseModel):
@@ -121,6 +149,8 @@ class TaskResponse(BaseModel):
     engine: str = ""
     fofa_query: str
     concurrency: int
+    deepen_cap: int = 2
+    auto_killsweep: bool = True
     src_rules: str = ""
     manual_targets: list[str] = Field(default_factory=list)
     auth_bindings: list[dict] = Field(default_factory=list)
@@ -128,17 +158,22 @@ class TaskResponse(BaseModel):
     fofa_config: dict = Field(default_factory=dict)
     engine_config: dict = Field(default_factory=dict)
     llm_usage: dict = Field(default_factory=dict)
+    engine_usage: dict = Field(default_factory=dict)
     created_at: str
     updated_at: str
     stats: Optional[TaskStats] = None
     pending_user_review: int = 0
+    is_top: bool = False
 
 
 class LLMSettingsDTO(BaseModel):
+    mode: Optional[str] = None
     base_url: Optional[str] = None
     api_key: Optional[str] = None
     model: Optional[str] = None
+    protocol: Optional[str] = None
     temperature: Optional[float] = None
+    providers: Optional[list[dict[str, Any]]] = None
 
 
 class FofaSettingsDTO(BaseModel):
@@ -157,9 +192,20 @@ class EngineSettingsDTO(BaseModel):
 
 class DefaultsSettingsDTO(BaseModel):
     concurrency: Optional[int] = None
+    deepen_cap: Optional[int] = None
     skip_score_threshold: Optional[float] = None
     worker_prompt_version: Optional[str] = None
     engine: Optional[str] = None
+
+
+class UiSettingsDTO(BaseModel):
+    theme: Optional[str] = None
+    accentHue: Optional[int] = None
+    wallpaperKind: Optional[str] = None
+    wallpaperUrl: Optional[str] = None
+    wallpaperFit: Optional[str] = None
+    wallpaperDim: Optional[float] = None
+    saved: Optional[bool] = None
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -167,3 +213,4 @@ class SettingsUpdateRequest(BaseModel):
     fofa: Optional[FofaSettingsDTO] = None
     engines: Optional[dict[str, EngineSettingsDTO]] = None   # 按引擎名索引
     defaults: Optional[DefaultsSettingsDTO] = None
+    ui: Optional[UiSettingsDTO] = None

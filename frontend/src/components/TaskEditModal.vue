@@ -1,6 +1,9 @@
 <script setup>
 import { computed, reactive, ref, watch } from "vue";
 import { api } from "../api.js";
+import { useAuthBindings, emptyBinding } from "../composables/useAuthBindings.js";
+import LlmModelPicker from "./LlmModelPicker.vue";
+import LlmPoolEditor from "./LlmPoolEditor.vue";
 
 const props = defineProps({
   open: Boolean,
@@ -8,29 +11,35 @@ const props = defineProps({
 });
 const emit = defineEmits(["close", "saved"]);
 
-const models = ref([]);            // 拉取到的可用模型列表
+const models = ref([]);
 const modelsLoading = ref(false);
 const modelsError = ref("");
-const useCustomModel = ref(false); // 列表外手输模式
+const taskProviders = ref([]);
+const poolEditor = ref(null);
+// inherit | single | pool
+const modelMode = ref("inherit");
 
 async function loadModels() {
+  if (!props.task?.id || modelMode.value !== "single") return;
   modelsLoading.value = true;
   modelsError.value = "";
   try {
-    const res = await api.listModels(form.base_url || undefined, form.api_key || undefined);
+    const res = await api.taskModels(props.task.id, {
+      base_url: form.base_url || undefined,
+      api_key: form.api_key || undefined,
+      key_ref: form.key_ref || undefined,
+      protocol: form.protocol,
+    });
     if (res?.ok && res.models?.length) {
       models.value = res.models;
-      // 当前模型不在列表里 → 默认进入手输模式，避免选错
-      useCustomModel.value = !!form.model && !models.value.includes(form.model);
+      if (!form.model || !models.value.includes(form.model)) form.model = models.value[0];
     } else {
       models.value = [];
       modelsError.value = res?.error || "未获取到模型列表";
-      useCustomModel.value = true;
     }
   } catch (e) {
     models.value = [];
     modelsError.value = "拉取失败，可手动输入模型名";
-    useCustomModel.value = true;
   } finally {
     modelsLoading.value = false;
   }
@@ -48,19 +57,26 @@ const form = reactive({
   src_rules: "",
   base_url: "",
   api_key: "",
+  key_ref: "",
   model: "",
+  protocol: "auto",
   prompt_version: "legacy",
   fofa_key: "",
   fofa_base_url: "",
   max_pages: 20,
   page_size: 100,
   concurrency: 3,
+  deepen_cap: 2,
+  auto_killsweep: true,
   skip_site_recon: false,
 });
-const authBindings = ref([{ target: "*", raw: "", username: "", password: "", cookie: "", authorization: "", login_url: "", note: "" }]);
+const { authBindings, addBinding, removeBinding, exportAuthBindings, bindingOptions } =
+  useAuthBindings(() => form.manual_targets);
+const saving = ref(false);
 const original = reactive({
   base_url: "",
   model: "",
+  protocol: "auto",
   prompt_version: "legacy",
   intent_mode: "",
   fofa_base_url: "",
@@ -69,41 +85,28 @@ const original = reactive({
 });
 const isSiteMode = computed(() => form.target_source === "site");
 const isFofaMode = computed(() => form.target_source === "fofa");
-const showAuthBindings = computed(() => !isFofaMode.value);
-const manualTargetLines = computed(() =>
-  form.manual_targets.split("\n").map((s) => s.trim()).filter(Boolean)
-);
-const bindingOptions = computed(() => {
-  const opts = [{ value: "*", label: "*（全部目标默认）" }];
-  for (const line of manualTargetLines.value) {
-    opts.push({ value: line, label: line });
-  }
-  return opts;
+const engineIsFofa = computed(() => !form.engine || form.engine === "fofa");
+const engineKey = computed(() => form.engine || "fofa");
+const queryPlaceholder = computed(() => {
+  const samples = {
+    fofa: 'title="统一身份认证" && domain=".edu.cn"',
+    quake: 'title:"统一身份认证" AND domain:"edu.cn"',
+    hunter: 'ip.isp="中国教育网"&&header.status_code="200"',
+    zoomeye: 'title="统一身份认证" && country="CN"',
+    shodan: 'http.title:"login" hostname:edu.cn',
+    censys: 'host.dns.names: edu.cn',
+  };
+  return samples[engineKey.value] || samples.fofa;
 });
-function emptyBinding() {
-  return { target: "*", raw: "", username: "", password: "", cookie: "", authorization: "", login_url: "", note: "" };
+
+const showAuthBindings = computed(() => !isFofaMode.value);
+
+function invalidateModelKey() {
+  form.key_ref = "";
+  models.value = [];
+  modelsError.value = "";
 }
-function addBinding() {
-  authBindings.value.push(emptyBinding());
-}
-function removeBinding(i) {
-  authBindings.value.splice(i, 1);
-  if (!authBindings.value.length) authBindings.value.push(emptyBinding());
-}
-function exportAuthBindings() {
-  return authBindings.value
-    .map((b) => ({
-      target: (b.target || "*").trim() || "*",
-      username: (b.username || "").trim(),
-      password: (b.password || "").trim(),
-      cookie: (b.cookie || "").trim(),
-      authorization: (b.authorization || "").trim(),
-      login_url: (b.login_url || "").trim(),
-      raw: (b.raw || "").trim(),
-      note: (b.note || "").trim(),
-    }))
-    .filter((b) => b.username || b.password || b.cookie || b.authorization || b.raw);
-}
+
 function loadAuthBindings(task) {
   const rows = Array.isArray(task?.auth_bindings) ? task.auth_bindings : [];
   if (!rows.length) {
@@ -117,6 +120,7 @@ function loadAuthBindings(task) {
     password: b.password || "",
     cookie: b.cookie || "",
     authorization: b.authorization || "",
+    headers: b.headers || "",
     login_url: b.login_url || "",
     note: b.note || "",
   }));
@@ -137,7 +141,9 @@ function fill(task) {
   form.src_rules = task.src_rules || "";
   form.base_url = modelCfg.base_url || "";
   form.api_key = "";
+  form.key_ref = modelCfg.key_ref || "";
   form.model = modelCfg.model || "";
+  form.protocol = modelCfg.protocol || "auto";
   form.prompt_version = modelCfg.prompt_version || "legacy";
   form.fofa_key = "";
   form.fofa_base_url = fofaCfg.base_url || "";
@@ -145,34 +151,107 @@ function fill(task) {
   form.page_size = fofaCfg.page_size ?? 100;
   form.skip_site_recon = !!fofaCfg.skip_site_recon;
   form.concurrency = task.concurrency || 3;
+  form.deepen_cap = task.deepen_cap ?? 2;
+  form.auto_killsweep = task.auto_killsweep !== false;
   loadAuthBindings(task);
+
+  const providers = Array.isArray(modelCfg.providers) ? modelCfg.providers : [];
+  taskProviders.value = providers.map((p, idx) => ({
+    name: p.name || `llm-${idx + 1}`,
+    base_url: p.base_url || "",
+    api_key: "",
+    api_key_set: !!p.api_key_set,
+    api_key_masked: p.api_key_masked || "",
+    key_ref: p.key_ref || "",
+    model: p.model || "",
+    protocol: p.protocol || "auto",
+    temperature: p.temperature ?? 0.3,
+    weight: p.weight ?? 1,
+    enabled: p.enabled !== false,
+    models: [],
+    modelsLoading: false,
+    modelsError: "",
+  }));
+
+  if (modelCfg.inherit_global !== false && !providers.length) {
+    modelMode.value = "inherit";
+  } else if (providers.length || modelCfg.mode === "pool") {
+    modelMode.value = "pool";
+  } else {
+    modelMode.value = "single";
+  }
+
   original.base_url = form.base_url;
   original.model = form.model;
+  original.protocol = form.protocol;
   original.prompt_version = form.prompt_version;
   original.intent_mode = form.intent_mode;
   original.fofa_base_url = form.fofa_base_url;
   original.max_pages = Number(form.max_pages);
   original.page_size = Number(form.page_size);
-  // 重置模型列表状态（打开弹窗时 watch 会随即自动 loadModels 拉好列表）
   models.value = [];
   modelsError.value = "";
-  useCustomModel.value = false;
 }
 
 watch(() => props.task, fill, { immediate: true });
 watch(() => props.open, (open) => {
   if (open) {
     fill(props.task);
-    loadModels();  // 打开即自动拉好可用模型列表，默认下拉选择
+    if (modelMode.value === "single") loadModels();
+  }
+});
+watch(modelMode, (mode) => {
+  if (mode === "single" && props.open) loadModels();
+  if (mode === "pool" && !taskProviders.value.length) {
+    taskProviders.value = [{
+      name: "llm-1",
+      base_url: form.base_url || "https://api.deepseek.com/v1",
+      api_key: "",
+      api_key_set: false,
+      api_key_masked: "",
+      key_ref: "",
+      model: form.model || "deepseek-chat",
+      protocol: form.protocol || "auto",
+      temperature: 0.3,
+      weight: 1,
+      enabled: true,
+      models: [],
+      modelsLoading: false,
+      modelsError: "",
+    }];
   }
 });
 
 async function save() {
-  const modelConfig = {};
-  if (form.base_url !== original.base_url) modelConfig.base_url = form.base_url;
-  if (form.model !== original.model) modelConfig.model = form.model;
+  if (modelMode.value === "single" && !form.api_key.trim() && !form.key_ref) return;
+  if (modelMode.value === "pool") {
+    const rows = poolEditor.value?.exportProviders?.() || [];
+    if (!rows.length || rows.some((p) => !p.base_url || !p.model || (!p.api_key && !p.key_ref))) {
+      alert("端点池每个端点都需要 base_url / 模型 / api_key（已保存的可留空保留）");
+      return;
+    }
+  }
+  if (saving.value) return;
+  saving.value = true;
+  try {
+  let modelConfig;
+  if (modelMode.value === "inherit") {
+    modelConfig = { inherit_global: true };
+  } else if (modelMode.value === "pool") {
+    modelConfig = {
+      inherit_global: false,
+      providers: poolEditor.value?.exportProviders?.() || [],
+    };
+  } else {
+    modelConfig = {
+      inherit_global: false,
+      base_url: form.base_url,
+      model: form.model,
+      protocol: form.protocol,
+    };
+    if (form.api_key.trim()) modelConfig.api_key = form.api_key.trim();
+  }
   if (form.prompt_version !== original.prompt_version) modelConfig.prompt_version = form.prompt_version;
-  if (form.api_key.trim()) modelConfig.api_key = form.api_key.trim();
 
   const maxPages = parseInt(form.max_pages) || 20;
   const pageSize = parseInt(form.page_size) || 100;
@@ -182,7 +261,6 @@ async function save() {
   if (form.intent_mode !== original.intent_mode) fofaConfig.intent_mode = form.intent_mode;
   if (form.fofa_key.trim()) fofaConfig.key = form.fofa_key.trim();
   if (form.fofa_base_url !== original.fofa_base_url) fofaConfig.base_url = form.fofa_base_url;
-  // 单站模式：总是显式带上开关值，支持从 true 改回 false。
   if (isSiteMode.value) fofaConfig.skip_site_recon = !!form.skip_site_recon;
 
   const updated = await api.updateTask(props.task.id, {
@@ -196,15 +274,20 @@ async function save() {
     auth_bindings: showAuthBindings.value ? exportAuthBindings() : [],
     src_rules: form.src_rules,
     concurrency: parseInt(form.concurrency) || 3,
+    deepen_cap: Math.max(0, Math.min(parseInt(form.deepen_cap) || 0, 10)),
+    auto_killsweep: form.auto_killsweep !== false,
     model_config_data: modelConfig,
     fofa_config: fofaConfig,
   });
   emit("saved", updated);
+  } finally {
+    saving.value = false;
+  }
 }
 </script>
 
 <template>
-  <div v-if="open" class="task-edit-backdrop" @click.self="emit('close')">
+  <div v-if="open" class="task-edit-backdrop">
     <form class="task-edit-modal" @submit.prevent="save">
       <header>
         <div>
@@ -216,7 +299,12 @@ async function save() {
 
       <div class="settings-grid">
         <label>任务名称 <input v-model="form.name" required /></label>
-        <label>worker 并发 <input v-model="form.concurrency" type="number" min="1" max="20" /></label>
+        <label>worker 并发 <input v-model="form.concurrency" type="number" min="1" max="32" /></label>
+        <label>自动深挖上限 <input v-model="form.deepen_cap" type="number" min="0" max="10" /></label>
+        <label class="check-line">
+          <input type="checkbox" v-model="form.auto_killsweep" />
+          复审通过后自动通杀
+        </label>
         <label>任务模式
           <select v-model="form.src_type">
             <option value="edusrc">EduSRC（教育行业）</option>
@@ -225,15 +313,15 @@ async function save() {
         </label>
         <label>目标来源
           <select v-model="form.target_source">
-            <option value="fofa">FOFA 自动搜</option>
+            <option value="fofa">测绘引擎自动搜</option>
             <option value="manual">手动清单</option>
-            <option value="both">两者</option>
+            <option value="both">测绘 + 手动</option>
             <option value="site">单站协作</option>
           </select>
         </label>
         <label v-if="!isSiteMode">搜索引擎
           <select v-model="form.engine">
-            <option value="">默认引擎</option>
+            <option value="">系统默认引擎</option>
             <option value="fofa">FOFA</option>
             <option value="quake">360 Quake</option>
             <option value="hunter">Hunter (鹰图)</option>
@@ -242,26 +330,32 @@ async function save() {
             <option value="censys">Censys</option>
           </select>
         </label>
+        <p v-if="!isSiteMode" class="field-hint">各引擎 API Key 在「设置 → 资产测绘」配置。</p>
         <label v-if="!isSiteMode">搜集方式
           <select v-model="form.intent_mode">
             <option value="">自动判断</option>
-            <option value="syntax">查询语法（FOFA 或引擎原生均可）</option>
+            <option value="syntax">查询语法（当前引擎官网语法）</option>
             <option value="intent">自然语言意图</option>
           </select>
         </label>
       </div>
 
       <label>漏洞类型（逗号分隔） <input v-model="form.vuln_types" /></label>
-      <label v-if="!isSiteMode">查询语法 / 搜集意图 <input v-model="form.fofa_query" /></label>
+      <label v-if="!isSiteMode">查询语法 / 搜集意图
+        <input v-model="form.fofa_query" :placeholder="queryPlaceholder" />
+      </label>
       <p v-if="!isSiteMode && form.intent_mode !== 'intent'" class="field-hint">
-        FOFA 语法会自动翻译到当前引擎；直接写该引擎原生语法则原样透传。
+        选了哪个引擎就写哪个引擎的官网语法，原样请求，不会改写成别的引擎语法。示例：<code>{{ queryPlaceholder }}</code>
       </p>
       <label v-else>目标相关信息 / 协作重点
         <textarea v-model="form.fofa_query" rows="4" placeholder="可写重点方向、后台位置等协作备注。登录凭据请填下方「登录凭据区」。"></textarea>
       </label>
-      <label>{{ isSiteMode ? "主目标 URL（每行一个，会自动拆成多条协作路线）" : "手动目标清单（每行一个）" }}
-        <textarea v-model="form.manual_targets" rows="3"></textarea>
+      <label>{{ isSiteMode ? "主目标 URL（每行一个，会自动拆成多条协作路线）" : "手动目标清单（每行一个，可粘贴杂乱资产表）" }}
+        <textarea v-model="form.manual_targets" rows="8" placeholder="支持行尾备注、括号 IP、裸域名；保存时自动清理，入队时查泄露凭据"></textarea>
       </label>
+      <p class="field-hint">
+        保存时自动清理备注/补协议/去重；搜集入队时会按根域补充泄露凭据。
+      </p>
 
       <section v-if="showAuthBindings" class="auth-bindings">
         <div class="auth-bindings-head">
@@ -288,6 +382,9 @@ async function save() {
               <label>密码 <input v-model="b.password" type="password" autocomplete="new-password" /></label>
               <label class="span2">Cookie <input v-model="b.cookie" /></label>
               <label class="span2">Authorization <input v-model="b.authorization" /></label>
+              <label class="span2">自定义请求头
+                <textarea v-model="b.headers" rows="2" placeholder="X-Auth-Ticket: xxxxx&#10;X-Api-Key: yyyyy"></textarea>
+              </label>
               <label class="span2">登录 URL <input v-model="b.login_url" /></label>
             </div>
           </details>
@@ -304,53 +401,67 @@ async function save() {
       </p>
 
       <details open>
-        <summary>高级：模型 / FOFA</summary>
-        <div class="settings-grid">
-          <label>模型 base_url <input v-model="form.base_url" placeholder="https://api.deepseek.com/v1" /></label>
+        <summary>高级：模型 / 测绘分页</summary>
+        <div class="llm-mode-switch" role="tablist" aria-label="任务模型方案">
+          <button type="button" role="tab" :aria-selected="modelMode === 'inherit'" :class="{ active: modelMode === 'inherit' }" @click="modelMode = 'inherit'">跟随系统</button>
+          <button type="button" role="tab" :aria-selected="modelMode === 'single'" :class="{ active: modelMode === 'single' }" @click="modelMode = 'single'">单端点</button>
+          <button type="button" role="tab" :aria-selected="modelMode === 'pool'" :class="{ active: modelMode === 'pool' }" @click="modelMode = 'pool'">端点池</button>
+        </div>
+
+        <div v-if="modelMode === 'single'" class="settings-grid">
+          <label>模型 base_url <input v-model="form.base_url" required placeholder="https://api.deepseek.com/v1" @input="invalidateModelKey" /></label>
           <label class="model-field">
             模型名
-            <div class="model-picker">
-              <select v-if="models.length && !useCustomModel" v-model="form.model">
-                <option v-for="m in models" :key="m" :value="m">{{ m }}</option>
-              </select>
-              <input v-else v-model="form.model" placeholder="deepseek-chat" />
-              <button type="button" class="ghost-btn" :disabled="modelsLoading" @click="loadModels" title="改了 base_url/api_key 后可重新拉取">
-                {{ modelsLoading ? "拉取中…" : "刷新" }}
-              </button>
-              <button
-                v-if="models.length"
-                type="button"
-                class="ghost-btn"
-                @click="useCustomModel = !useCustomModel"
-              >
-                {{ useCustomModel ? "选列表" : "手动输入" }}
-              </button>
-            </div>
-            <small v-if="modelsError" class="model-hint">{{ modelsError }}</small>
-            <small v-else-if="models.length" class="model-hint">已获取 {{ models.length }} 个可用模型</small>
+            <LlmModelPicker
+              v-model="form.model"
+              :models="models"
+              :loading="modelsLoading"
+              :error="modelsError"
+              required
+              refresh-label="刷新"
+              @refresh="loadModels"
+            />
           </label>
-          <label>Worker 提示词
-            <select v-model="form.prompt_version">
-              <option value="current">current（当前省 token 版）</option>
-              <option value="legacy">legacy（旧版 23/25 风格）</option>
-              <option value="modern">modern（当前完整版）</option>
+          <label>模型协议
+            <select v-model="form.protocol" @change="invalidateModelKey">
+              <option value="auto">自动识别</option>
+              <option value="openai_chat">OpenAI Chat Completions</option>
+              <option value="anthropic_messages">Anthropic Messages</option>
             </select>
           </label>
-          <label>模型 api_key <input v-model="form.api_key" type="password" placeholder="留空保留原值" /></label>
-          <label v-if="!isSiteMode">FOFA key <input v-model="form.fofa_key" type="password" placeholder="留空保留原值" /></label>
-          <label v-if="!isSiteMode">FOFA API 端点 <input v-model="form.fofa_base_url" placeholder="https://fofa.info" /></label>
-          <label v-if="!isSiteMode">FOFA 最大页数 <input v-model="form.max_pages" type="number" min="1" max="200" /></label>
-          <label v-if="!isSiteMode">FOFA page_size <input v-model="form.page_size" type="number" min="1" max="1000" /></label>
+          <label>模型 api_key <input v-model="form.api_key" :required="!form.key_ref" type="password" :placeholder="form.key_ref ? '已配置，留空保留原值' : 'sk-...'" /></label>
+        </div>
+
+        <LlmPoolEditor
+          v-else-if="modelMode === 'pool'"
+          ref="poolEditor"
+          v-model="taskProviders"
+          :task-id="task?.id || ''"
+          :defaults="{ base_url: form.base_url, model: form.model, protocol: form.protocol }"
+        />
+
+        <div class="settings-grid" style="margin-top: 12px">
+          <label v-if="!isSiteMode">搜集最大页数 <input v-model="form.max_pages" type="number" min="1" max="200" /></label>
+          <label v-if="!isSiteMode">每页条数 <input v-model="form.page_size" type="number" min="1" max="1000" /></label>
+          <p v-if="!isSiteMode" class="field-hint full">分页对当前选用的测绘引擎生效。</p>
+          <template v-if="!isSiteMode && engineIsFofa">
+            <label>FOFA Key（任务级覆盖） <input v-model="form.fofa_key" type="password" placeholder="留空保留原值" /></label>
+            <label>FOFA API 端点 <input v-model="form.fofa_base_url" placeholder="https://fofa.info" /></label>
+            <p class="field-hint full">仅 FOFA 支持任务级 Key/端点覆盖；其它引擎请改系统设置。</p>
+          </template>
         </div>
       </details>
 
-      <label>SRC 规则
-        <textarea v-model="form.src_rules" rows="3"></textarea>
+      <label>SRC 规则（可选，叠加在内置标准上，不替换）
+        <textarea v-model="form.src_rules" rows="3" placeholder="例：本校不收弱口令；重点收越权与未授权。"></textarea>
       </label>
+      <p class="field-hint">
+        已内置{{ form.src_type === 'enterprise' ? '企业SRC' : 'EduSRC' }}标准。这里只追加本任务额外要求；留空则只用内置标准。与内置冲突时按更严的执行，不能放宽红线。
+      </p>
 
       <footer>
         <button type="button" @click="emit('close')">取消</button>
-        <button type="submit" class="primary">保存参数</button>
+        <button type="submit" class="primary" :disabled="saving">{{ saving ? "保存中…" : "保存参数" }}</button>
       </footer>
     </form>
   </div>
@@ -361,33 +472,5 @@ async function save() {
   display: flex;
   flex-direction: column;
   gap: 4px;
-}
-.model-picker {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-}
-.model-picker select,
-.model-picker input {
-  flex: 1;
-  min-width: 0;
-}
-.ghost-btn {
-  flex: 0 0 auto;
-  padding: 6px 10px;
-  font-size: 12px;
-  border: 1px solid var(--border, #d0d5dd);
-  background: transparent;
-  border-radius: 6px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.ghost-btn:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-.model-hint {
-  color: var(--muted, #98a2b3);
-  font-size: 11px;
 }
 </style>

@@ -13,7 +13,7 @@ import logging
 import os
 import threading
 import traceback
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urljoin, urlparse, urlunparse
 
 from sqlalchemy import select
@@ -27,30 +27,56 @@ from app.agents import playbook_router
 from app.agents import prefilter
 from app.agents import site_collab
 from app.agents import target_cluster
-from app.agents.deepen import DEEPEN_CAP  # 单 target 深挖上限（人工+AI 合计，防死循环）
+from app.agents import auth_bootstrap
+from app.agents.deepen import deepen_cap_for  # 任务级自动深挖上限（防死循环）
 from app.agents.prompts import is_enterprise_src, should_escalate
 from app.agents.reviewer import Reviewer
 from app.agents.worker import Worker
 from app.wumi import frontier as wumi_frontier
 from app.wumi import recheck as wumi_recheck
 from app.agent_runtime import (
-    AGENT_EXECUTOR, COLLECTOR_IO_EXECUTOR, WORKER_MAX_CONCURRENCY,
+    AGENT_EXECUTOR, COLLECTOR_IO_EXECUTOR,
+    QUEUE_LIVENESS_BATCH_SIZE, QUEUE_LIVENESS_CONCURRENCY,
     agent_semaphore, shutdown_agent_executor,
 )
 from app.db.models import CST, Finding, Killsweep, Review, Target, Task, TaskEvent
 from app.db.session import SessionLocal
+from app.queue_policy import ready_queue_clause, utc_naive_now
 from app.events import bus
+from app.maintenance.cleanup import TRACE_FINE_KINDS, prune_target_traces
+from app.engines.meter import persist_engine_usage
 from app.llm.client import LLMClient
+from app.llm.usage import persist_usage
 from app.settings_service import (
     llm_client_for_task,
-    resolve_fofa_base_url,
-    resolve_fofa_key,
+    resolve_engine_config,
+    resolve_engine_name,
+    resolve_llm_runtime_mode,
     resolve_worker_prompt_version,
 )
 from app.schemas import Finding as FindingSchema
 from app.schemas import Verdict
 
 logger = logging.getLogger("autohunter.orchestrator")
+
+
+def _backfill_target_auth(tgt: Target, task_obj: Task | None, fallback_url: str) -> None:
+    """单站派生 Target 可能没拷 auth_context；启动时从任务凭据区回填。"""
+    if tgt.auth_context or not task_obj:
+        return
+    bindings = getattr(task_obj, "auth_bindings", None)
+    if not bindings:
+        return
+    try:
+        from app.agents.manual_targets import parse_manual_targets
+        manual = [item["url"] for item in parse_manual_targets(task_obj.manual_targets or [])]
+        ctx = auth_bootstrap.resolve_auth_context_for_target(
+            bindings, tgt.url or fallback_url, manual,
+        )
+        if ctx:
+            tgt.auth_context = ctx
+    except Exception:
+        logger.debug("auth backfill skipped url=%s", fallback_url, exc_info=True)
 
 
 def _now_iso() -> str:
@@ -91,8 +117,25 @@ def _escalation_is_significant(orig_severity: str, res: dict) -> bool:
 
 
 LOOP_INTERVAL = 3.0
+# 连续这么多次「无法创建线程」就自动暂停。再空转只会把线程耗尽变成永久的
+# 「运行中、worker 为 0」，停止接口还会把退出异常返成 500。
+THREAD_EXHAUST_PAUSE_AFTER = 3
 LOW_WATERMARK = 5
 MAX_RETRY = 1  # 单 target 最多再挖 1 次
+# Worker 细粒度轨迹：运行中落库供刷新回看；worker 结束后由 maintenance.cleanup
+# 删除 TRACE_FINE_KINDS，保留 start/finish/finding_* 摘要。
+_WORKER_TRACE_KINDS = frozenset({
+    "worker_start", "worker_finish", "worker_cancelled", "worker_auto_finish",
+    "worker_thought", "worker_directive", "worker_resume",
+    "tool_http", "tool_shell", "tool_shell_blocked", "tool_arg_error",
+    "tool_exception", "tool_js_analyze", "tool_decode", "tool_waf_advice",
+    "tool_fofa_lookup", "tool_session_set",
+    "llm_round_start", "llm_error", "llm_soft_retry", "llm_interrupt",
+    "finding_submitted", "finding_duplicate", "finding_invalid",
+    "auth_status", "finish_blocked",
+})
+_TRACE_TEXT_KEYS = ("text", "command", "url", "error", "message", "reason", "query", "summary")
+_TRACE_LONG_KEYS = ("error_copy", "diagnostic", "detail")
 # 单 target 超时兜底。
 # WORKER_WALL_TIMEOUT 保持向后兼容：现在作为「无活动空闲超时」默认值。
 # 活跃 worker 可继续运行到 WORKER_MAX_WALL_TIMEOUT，避免深挖正在推进时被 30min 一刀切。
@@ -100,6 +143,26 @@ WORKER_WALL_TIMEOUT = float(os.environ.get("WORKER_WALL_TIMEOUT", "1800"))
 WORKER_IDLE_TIMEOUT = float(os.environ.get("WORKER_IDLE_TIMEOUT", str(WORKER_WALL_TIMEOUT)))
 WORKER_MAX_WALL_TIMEOUT = float(os.environ.get("WORKER_MAX_WALL_TIMEOUT", str(max(WORKER_WALL_TIMEOUT * 4, WORKER_WALL_TIMEOUT))))
 WORKER_WAIT_POLL_INTERVAL = float(os.environ.get("WORKER_WAIT_POLL_INTERVAL", "10"))
+# 等待 worker 并发位的超时：并发位被幽灵线程长期占住时 acquire 可能永远等不到，
+# 超时后把目标回队列并退出本协程，避免「启动中…」无限挂起（由下一轮 tick 再试）。
+WORKER_SEM_ACQUIRE_TIMEOUT = float(os.environ.get("WORKER_SEM_ACQUIRE_TIMEOUT", "120"))
+
+# 全局 worker 协程登记。多任务各自按本任务并发起协程时，总数会超过全局池，
+# 多出来的协程堵在 acquire() 上，目标却已经是 scanning，看板就停在「启动中」。
+# 派发前按全局余量收口。思路来自 jacketser：https://github.com/StanleyNull/AutoHunter/pull/95
+_GLOBAL_WORKER_TASKS: set[asyncio.Task] = set()
+
+
+def _worker_limit() -> int:
+    """运行时读全局并发上限。设置或环境变量改过之后，from-import 的旧值不会更新。"""
+    from app import agent_runtime
+    return int(getattr(agent_runtime, "WORKER_MAX_CONCURRENCY", 1) or 1)
+
+
+def _global_worker_slots_free() -> int:
+    for done_task in [t for t in _GLOBAL_WORKER_TASKS if t.done()]:
+        _GLOBAL_WORKER_TASKS.discard(done_task)
+    return max(0, _worker_limit() - len(_GLOBAL_WORKER_TASKS))
 REVIEW_WALL_TIMEOUT = float(os.environ.get("REVIEW_WALL_TIMEOUT", "600"))
 KILLSWEEP_WALL_TIMEOUT = float(os.environ.get("KILLSWEEP_WALL_TIMEOUT", "3600"))
 # 扩大危害深挖刻意克制：轮数少、墙钟短，打不动就撤。
@@ -124,13 +187,14 @@ FOFA_AUTH_FAIL_PAUSE_THRESHOLD = int(os.environ.get("FOFA_AUTH_FAIL_PAUSE_THRESH
 STALE_NO_WORKER_GRACE = float(os.environ.get("STALE_NO_WORKER_GRACE", "150"))
 # 派发前探活：queued 目标真正交给 worker 前再复查一次，避免 worker 时间浪费在死链上。
 QUEUE_LIVENESS_TIMEOUT = float(os.environ.get("QUEUE_LIVENESS_TIMEOUT", "6"))
-QUEUE_LIVENESS_CONCURRENCY = int(os.environ.get("QUEUE_LIVENESS_CONCURRENCY", "8"))
 QUEUE_LIVENESS_CACHE_TTL = float(os.environ.get("QUEUE_LIVENESS_CACHE_TTL", "300"))
 QUEUE_LOW_SUCCESS_SKIP = os.environ.get("QUEUE_LOW_SUCCESS_SKIP", "1").lower() not in {"0", "false", "no"}
 QUEUE_LOW_SUCCESS_SCORE_THRESHOLD = float(os.environ.get("QUEUE_LOW_SUCCESS_SCORE_THRESHOLD", "-3.5"))
 QUEUE_TRANSIENT_PREFILTER_COOLDOWN = float(os.environ.get("QUEUE_TRANSIENT_PREFILTER_COOLDOWN", "900"))
+QUEUE_TRANSIENT_PREFILTER_MAX_FAILURES = max(1, int(os.environ.get("QUEUE_TRANSIENT_PREFILTER_MAX_FAILURES", "3")))
 QUEUE_DISPATCH_CANDIDATE_LIMIT = max(30, int(os.environ.get("QUEUE_DISPATCH_CANDIDATE_LIMIT", "120")))
-QUEUE_LIVENESS_BATCH_SIZE = max(1, int(os.environ.get("QUEUE_LIVENESS_BATCH_SIZE", "24")))
+# 同款簇冷却只需要「在途 + 最近死/跳过」，禁止每次派发把任务全表 dead/skipped 灌进内存。
+QUEUE_CLUSTER_HISTORY_LIMIT = max(100, int(os.environ.get("QUEUE_CLUSTER_HISTORY_LIMIT", "800")))
 
 _LOW_SUCCESS_SCORE_MARKERS = (
     "pure_frontend", "pure_marketing_site", "static_assets", "data_display_platform",
@@ -240,11 +304,24 @@ def _log_bg_task_exc(task: asyncio.Future, label: str) -> None:
                      exc_info=(type(exc), exc, exc.__traceback__))
 
 
+def _bracket_ipv6_host(host: str) -> str:
+    """裸 IPv6 加方括号，避免拼进 URL 后被 urlparse/httpx 误当 host:port。
+
+    形如 `250:4809:3:fcfc:feff:febc:b092` 的裸 IPv6，直接拼 `http://<ip>` 会让
+    解析器把最后一段当端口 → `ValueError: Port could not be cast to integer`。
+    """
+    from app.urlnorm import bracket_ipv6_host
+    return bracket_ipv6_host(host)
+
+
 def _with_scheme(url_or_host: str) -> str:
     s = (url_or_host or "").strip()
     if not s:
         return ""
-    return s if "://" in s else f"http://{s}"
+    if "://" in s:
+        return s
+    from app.urlnorm import ensure_scheme
+    return ensure_scheme(s)
 
 
 def _swap_url_scheme(url: str) -> str:
@@ -278,7 +355,7 @@ def _probe_target_liveness(url: str, host: str, timeout: float) -> dict:
     urls = _probe_urls(url, host)
     skipped: list[dict] = []
     for probe_url in urls:
-        skip, reason, info = prefilter.should_skip_ex(host, probe_url)
+        skip, reason, info = prefilter.should_skip_ex(host, probe_url, timeout=timeout)
         if not skip:
             return {
                 "alive": True,
@@ -307,8 +384,12 @@ def _probe_target_liveness(url: str, host: str, timeout: float) -> dict:
     }
 
 
-def _llm_for_task(task: Task) -> LLMClient:
-    return llm_client_for_task(task)
+def _llm_for_task(task: Task, on_provider_failure=None, on_provider_selected=None) -> LLMClient:
+    return llm_client_for_task(
+        task,
+        on_provider_failure=on_provider_failure,
+        on_provider_selected=on_provider_selected,
+    )
 
 
 class TaskRunner:
@@ -329,11 +410,16 @@ class TaskRunner:
         self._escalation_inflight: set[str] = set()  # 正在做扩大危害深挖的 finding_id
         self._escalation_tasks: dict[str, asyncio.Task] = {}
         self._escalation_cancel_events: dict[str, threading.Event] = {}
+        # 扩大危害活态（看板展示）
+        self._live_escalations: dict[str, dict] = {}
         # 实时看板：每个在跑 worker 的活态 {target_id: {host, url, round, action, started_at, findings}}
         self._live: dict[str, dict] = {}
         self._worker_last_activity: dict[str, float] = {}
         # worker 原地等 LLM 恢复的累计秒数（等待时间不计入 worker 最大墙钟，防被误回收）
         self._worker_llm_wait: dict[str, float] = {}
+        # 人工 mid-run 指令队列：target_id → [directive, ...]（线程安全）
+        self._worker_directives: dict[str, list[str]] = {}
+        self._worker_directive_lock = threading.Lock()
         # 临时 LLM 错误回队计数（内存级，不耗 retry_count）：防止模型持续抽风时目标无限回队。
         self._transient_llm_requeue: dict[str, int] = {}
         # 企业模式缓存：企业目标多为用户指定的具体资产，不做同款簇冷却/限流
@@ -342,11 +428,140 @@ class TaskRunner:
         self._is_enterprise: bool = False
         # 派发前探活缓存：刚确认存活的 queued 目标短时间内不重复发包。
         self._queue_liveness_ok_until: dict[str, float] = {}
-        # 5xx 等临时预筛失败不进终态 skipped，只做短冷却，稍后再探。
-        self._queue_prefilter_retry_after: dict[str, float] = {}
+        # 5xx 冷却和失败次数写在 Target 上，重启不丢。
+        # 端点池全部冷却时按 worker 返回的 retry-after 暂缓该目标，不消耗普通重试次数。
+        self._llm_provider_retry_after: dict[str, float] = {}
+        # 全池不可用是任务级条件；冷却期间不要让其它 queued 目标逐个启动再回队。
+        self._llm_pool_retry_after: float = 0
+        # 连续 RuntimeError: can't start new thread 的次数。成功一轮就清零。
+        self._thread_exhaust_streak: int = 0
 
     def live_workers(self) -> list[dict]:
         return list(self._live.values())
+
+    def live_escalations(self) -> list[dict]:
+        return list(self._live_escalations.values())
+
+    def inject_directive(self, target_id: str, directive: str) -> dict:
+        """向运行中的 worker 注入人工实时指令，下一轮 LLM 前生效。"""
+        text = (directive or "").strip()
+        if not text:
+            return {"ok": False, "error": "指令不能为空"}
+        if target_id not in self._active_workers:
+            return {"ok": False, "error": "该目标当前没有运行中的 worker"}
+        text = text[:2000]
+        with self._worker_directive_lock:
+            self._worker_directives.setdefault(target_id, []).append(text)
+        live = self._live.get(target_id) or {}
+        host = live.get("host") or target_id
+        try:
+            asyncio.get_running_loop().create_task(bus.publish(self.task_id, {
+                "agent": "orchestrator",
+                "kind": "worker_directive_queued",
+                "target_id": target_id,
+                "host": host,
+                "text": text[:300],
+                "message": f"已向 {host} 排队人工指令（下一轮生效）",
+                "ts": _now_iso(),
+            }))
+        except RuntimeError:
+            pass
+        return {"ok": True, "target_id": target_id, "host": host, "queued": True}
+
+    def _pop_directive(self, target_id: str) -> str | None:
+        with self._worker_directive_lock:
+            q = self._worker_directives.get(target_id) or []
+            if not q:
+                return None
+            text = q.pop(0)
+            if not q:
+                self._worker_directives.pop(target_id, None)
+            return text
+
+    def cancel_escalation(self, finding_id: str, reason: str = "用户取消扩大危害") -> dict:
+        """取消单个正在进行的扩大危害任务。"""
+        if finding_id not in self._escalation_inflight and finding_id not in self._escalation_tasks:
+            return {"ok": False, "error": "该洞当前没有进行中的扩大危害"}
+        if ev := self._escalation_cancel_events.get(finding_id):
+            ev.set()
+        if t := self._escalation_tasks.get(finding_id):
+            t.cancel()
+        live = self._live_escalations.pop(finding_id, None) or {}
+        title = live.get("title") or finding_id
+        try:
+            asyncio.get_running_loop().create_task(bus.publish(self.task_id, {
+                "agent": "escalation",
+                "kind": "escalate_cancelled",
+                "finding_id": finding_id,
+                "message": f"扩大危害已取消：{title}",
+                "reason": reason,
+                "ts": _now_iso(),
+            }))
+        except RuntimeError:
+            pass
+        return {"ok": True, "finding_id": finding_id, "title": title}
+
+    @staticmethod
+    def _truncate_trace_payload(payload: dict) -> dict:
+        out: dict = {}
+        for k, v in (payload or {}).items():
+            if k in ("finding",):
+                continue
+            if k in _TRACE_LONG_KEYS and isinstance(v, str):
+                out[k] = v[:2000]
+            elif k in _TRACE_TEXT_KEYS and isinstance(v, str):
+                out[k] = v[:500]
+            elif isinstance(v, str) and len(v) > 300:
+                out[k] = v[:300]
+            elif isinstance(v, (str, int, float, bool)) or v is None:
+                out[k] = v
+            elif isinstance(v, list) and len(v) <= 8:
+                out[k] = v
+            elif isinstance(v, dict) and len(v) <= 12:
+                out[k] = {sk: (sv[:200] if isinstance(sv, str) and len(sv) > 200 else sv)
+                          for sk, sv in list(v.items())[:12]
+                          if isinstance(sv, (str, int, float, bool, type(None)))}
+        return out
+
+    def _schedule_prune_target_traces(self, task_id: str, target_id: str) -> None:
+        """worker 结束后异步清细粒度轨迹（保留摘要）；失败不影响主路径。"""
+        try:
+            t = asyncio.get_running_loop().create_task(prune_target_traces(task_id, target_id))
+            t.add_done_callback(lambda f: _log_bg_task_exc(f, "prune_target_traces"))
+        except RuntimeError:
+            pass
+
+    async def _persist_worker_trace(self, task_id: str, target_id: str, kind: str, payload: dict) -> None:
+        """选择性落库 worker 细粒度事件，刷新后可回看。"""
+        if kind not in _WORKER_TRACE_KINDS:
+            return
+        # 细粒度：活态已摘掉说明 worker 已收尾，跳过迟到的落库，避免清完又写回。
+        if kind in TRACE_FINE_KINDS and target_id not in self._live:
+            return
+        safe = self._truncate_trace_payload(payload)
+        msg = ""
+        if kind == "worker_thought":
+            msg = (safe.get("text") or "")[:300]
+        elif kind == "tool_http":
+            msg = f"{safe.get('method', 'GET')} {safe.get('url', '')}"[:300]
+        elif kind == "tool_shell":
+            msg = f"$ {safe.get('command', '')}"[:300]
+        elif kind == "worker_directive":
+            msg = f"人工指令: {(safe.get('text') or '')[:200]}"
+        elif kind in ("llm_error", "tool_exception", "tool_arg_error"):
+            msg = str(safe.get("error") or safe.get("message") or kind)[:300]
+        else:
+            msg = str(safe.get("message") or kind)[:200]
+        try:
+            async with SessionLocal() as session:
+                session.add(TaskEvent(
+                    task_id=task_id, agent="worker", kind=kind, level="info",
+                    message=msg,
+                    payload={"target_id": target_id, **safe},
+                ))
+                await session.commit()
+        except Exception:
+            logger.debug("persist worker trace failed task=%s kind=%s", task_id[:8], kind, exc_info=True)
 
     def diagnostic_snapshot(self) -> dict:
         return {
@@ -384,8 +599,97 @@ class TaskRunner:
         await bus.publish(self.task_id, {"agent": agent, "kind": kind, "level": level,
                                          "message": message, "ts": _now_iso(), **payload})
 
+    @staticmethod
+    def _llm_payload(llm: LLMClient, model_role: str) -> dict:
+        config = getattr(llm, "selected_provider", None)
+        return {
+            "model_role": model_role,
+            "model": getattr(config, "model", "") or "",
+            "base_url": getattr(config, "base_url", "") or "",
+        }
+
+    @staticmethod
+    def _finding_llm_fields(*, model: str = "", base_url: str = "") -> dict:
+        """写入 Finding 的模型归因字段（端点池模式下用于事后查看哪个洞由哪个模型打出）。"""
+        return {
+            "llm_model": str(model or "").strip()[:200],
+            "llm_base_url": str(base_url or "").strip()[:300],
+        }
+
+    def _live_llm_fields(self, target_id: str) -> dict:
+        state = self._live.get(target_id) or {}
+        return self._finding_llm_fields(
+            model=state.get("model") or "",
+            base_url=state.get("model_base_url") or state.get("base_url") or "",
+        )
+
+    def _provider_selected_callback(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        target_id: str,
+        model_role: str,
+    ):
+        def on_selected(info: dict) -> None:
+            def apply_selection() -> None:
+                state = self._live.get(target_id)
+                if not state:
+                    return
+                state["model_role"] = model_role
+                state["model"] = str(info.get("model") or "")
+                state["model_base_url"] = str(info.get("base_url") or "")
+
+            loop.call_soon_threadsafe(apply_selection)
+
+        return on_selected
+
+    def _provider_failure_callback(self, loop: asyncio.AbstractEventLoop, agent: str, **extra):
+        def on_failure(info: dict) -> None:
+            payload = {**(info or {}), **extra}
+            future = asyncio.run_coroutine_threadsafe(
+                self._record_provider_failure(agent, payload),
+                loop,
+            )
+            future.add_done_callback(_consume_task_exception)
+        return on_failure
+
+    async def _record_provider_failure(self, agent: str, payload: dict) -> None:
+        model = payload.get("model") or ""
+        base_url = payload.get("base_url") or ""
+        kind = payload.get("kind") or "failed"
+        consecutive = int(payload.get("consecutive_failures") or 0)
+        cooldown_seconds = int(payload.get("cooldown_seconds") or 0)
+        transition = payload.get("transition") or ""
+        pool_mode = bool(payload.get("pool_mode"))
+        if transition in {"cooldown_probe_failed", "behavior_cooldown_started"}:
+            message = (
+                f"LLM 进入冷却：{model} @ {base_url}"
+                f"（{kind}，连续失败 {consecutive} 次，冷却 {cooldown_seconds} 秒）"
+            )
+        elif pool_mode:
+            message = (
+                f"LLM 端点运行失败，正在尝试池内其它端点：{model} @ {base_url}"
+                f"（{kind}，连续失败 {consecutive} 次）"
+            )
+        else:
+            # 单端点：不要提「池内换端」，沿用普通失败文案
+            message = (
+                f"LLM 调用失败：{model} @ {base_url}"
+                f"（{kind}，连续失败 {consecutive} 次）"
+            )
+        event_payload = dict(payload)
+        event_payload["error_kind"] = event_payload.pop("kind", kind)
+        async with SessionLocal() as session:
+            await self._log(
+                session,
+                agent,
+                "llm_provider_failed",
+                message,
+                level="error",
+                **event_payload,
+            )
+
     async def recover(self, session: AsyncSession) -> None:
-        """重启恢复：assigned/scanning → queued；不动已有 Finding/Review。"""
+        """重启恢复：assigned/scanning → queued（超重试上限则转 dead 硬骨头库）；不动已有 Finding/Review。"""
         rows = (await session.execute(
             select(Target).where(
                 Target.task_id == self.task_id, Target.status.in_(["assigned", "scanning"])
@@ -406,27 +710,98 @@ class TaskRunner:
         )
 
     async def run_forever(self) -> None:
-        async with SessionLocal() as session:
-            await self.recover(session)
-        while not self._stop.is_set():
-            try:
-                await self._tick()
-            except Exception as exc:
-                tb = traceback.format_exc()
-                # 完整 traceback 只进后端日志（服务端可查），不写事件流，避免把 SQL
-                # 参数里的 leaked_creds 明文暴露到前端看板。
-                logger.warning("TaskRunner[%s] tick error:\n%s", self.task_id, tb)
-                summary = self._summarize_exc(exc)
-                async with SessionLocal() as s:
-                    if self._is_quota_error(tb):
-                        await self._stop_task_for_quota(s, tb)
-                        await self._log(s, "orchestrator", "quota_stop",
-                                        "LLM/API 额度不足，任务已自动停止", level="error")
+        crashed = False
+        try:
+            async with SessionLocal() as session:
+                await self.recover(session)
+            while not self._stop.is_set():
+                try:
+                    await self._tick()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    tb = traceback.format_exc()
+                    # 完整 traceback 只进后端日志（服务端可查），不写事件流，避免把 SQL
+                    # 参数里的 leaked_creds 明文暴露到前端看板。
+                    logger.warning("TaskRunner[%s] tick error:\n%s", self.task_id, tb)
+                    summary = self._summarize_exc(exc)
+                    thread_dead = (
+                        isinstance(exc, RuntimeError) and "can't start new thread" in str(exc)
+                    )
+                    if thread_dead:
+                        self._thread_exhaust_streak += 1
                     else:
-                        # 只记可读的异常摘要（类名+消息），不糊整条 SQL/参数。
-                        await self._log(s, "orchestrator", "error",
-                                        f"主循环异常: {summary}", level="error")
-            await asyncio.sleep(LOOP_INTERVAL)
+                        self._thread_exhaust_streak = 0
+                    try:
+                        async with SessionLocal() as s:
+                            if self._is_quota_error(tb):
+                                await self._stop_task_for_quota(s, tb)
+                                await self._log(s, "orchestrator", "quota_stop",
+                                                "LLM/API 额度不足，任务已自动停止", level="error")
+                            else:
+                                # 只记可读的异常摘要（类名+消息），不糊整条 SQL/参数。
+                                await self._log(s, "orchestrator", "error",
+                                                f"主循环异常: {summary}", level="error")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        # 记错误本身也要开一条 aiosqlite 连接（一条一个线程）。
+                        # 线程耗尽时这里会再抛 RuntimeError: can't start new thread。
+                        # 这个异常若逃出主循环，任务停在 running、worker 为 0；
+                        # 之后点停止会把已结束任务的异常 await 出来，接口变成 500，
+                        # 前端不刷新，看板就一直显示运行中。
+                        logger.exception(
+                            "TaskRunner[%s] failed to persist tick error", self.task_id
+                        )
+                    if (
+                        self._thread_exhaust_streak >= THREAD_EXHAUST_PAUSE_AFTER
+                        and not self._stop.is_set()
+                    ):
+                        await self._pause_after_loop_exit(
+                            "连续无法创建线程，任务已自动暂停，可重新启动"
+                        )
+                        self._stop.set()
+                        break
+                else:
+                    self._thread_exhaust_streak = 0
+                await asyncio.sleep(LOOP_INTERVAL)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            crashed = True
+            logger.exception("TaskRunner[%s] loop exited", self.task_id)
+        finally:
+            if crashed and not self._stop.is_set():
+                await self._pause_after_loop_exit()
+
+    async def _pause_after_loop_exit(self, reason: str = "主循环异常退出，任务已自动暂停，可重新启动") -> None:
+        """主循环意外退出时把 running/idle 收成暂停，避免看板永远显示运行中。"""
+        try:
+            async with SessionLocal() as session:
+                task = await session.get(Task, self.task_id)
+                if not task or task.status not in ("running", "idle"):
+                    return
+                task.status = "paused"
+                await session.commit()
+                await self._log(session, "orchestrator", "auto_paused", reason, level="error")
+        except Exception:
+            logger.exception("TaskRunner[%s] failed to pause after loop exit", self.task_id)
+
+    async def _committed_status_halted(self) -> bool:
+        """其它事务是否已经把任务停掉或暂停。
+
+        必须用独立连接。本轮 tick 的 session 还拿着开头读到的 running 快照，
+        看那份快照会把用户刚提交的 stopped 盖回 idle/running。
+        """
+        try:
+            async with SessionLocal() as session:
+                status = (await session.execute(
+                    select(Task.status).where(Task.id == self.task_id)
+                )).scalar_one_or_none()
+        except Exception:
+            logger.exception("TaskRunner[%s] failed to read committed status", self.task_id)
+            return False
+        return status in ("paused", "stopped")
 
     async def _tick(self) -> None:
         async with SessionLocal() as session:
@@ -435,24 +810,73 @@ class TaskRunner:
                 return
             self._is_enterprise = is_enterprise_src(task.src_type)
 
-            # 1. 队列水位低 → 补目标
+            # 先清掉被 stop/取消打断留下的「正在入队 x/y」中间态，避免看板永久假卡死。
+            # 必须放在派发/搜集之前：_pop_queued 探活可能很慢，不能等 refill 才清。
+            fc0 = dict(task.fofa_config or {})
+            phase0 = str(fc0.get("collector_phase") or "")
+            text0 = str(fc0.get("collector_phase_text") or "")
+            if phase0 in ("enrich", "dispatch") and "正在入队" in text0:
+                queued0 = await self._count(session, "queued")
+                if queued0 >= LOW_WATERMARK:
+                    fc0["collector_phase"] = "idle"
+                    fc0["collector_phase_text"] = (
+                        f"队列充足（queued={queued0}），搜集待命"
+                    )
+                    task.fofa_config = fc0
+                    await session.commit()
+
+            # 1. 先派发已有队列，再跑搜集。
+            # 大批量手动入队（如 8000+）可能卡在补凭据/分批 commit 很久；
+            # 若先 await refill，worker 会整段空转，看板也像「卡死」。
+            self._reap_workers()
+            await self._reclaim_stale(session)
+            effective_cap = min(task.concurrency, _worker_limit())
+            free = min(effective_cap - len(self._active_workers), _global_worker_slots_free())
+            for _ in range(max(0, free)):
+                target = await self._pop_queued(session)
+                if not target:
+                    break
+                self._spawn_worker(task, target)
+
+            # 2. 队列水位低 → 补目标（可能很慢，但不再堵住上面的派发）
             async def collector_progress(phase: str, text: str, payload: dict) -> None:
-                await self._log(
-                    session,
+                # _persist=False：入队中间态只 commit fofa_config 给看板进度条，
+                # 不写 TaskEvent（避免「正在入队 x/y」刷屏）。
+                data = dict(payload or {})
+                persist = data.pop("_persist", True)
+                if persist:
+                    await self._log(
+                        session,
+                        "collector",
+                        "collector_phase",
+                        text,
+                        phase=phase,
+                        **data,
+                    )
+                    return
+                await session.commit()
+
+            added = await collector.refill(
+                session,
+                task,
+                LOW_WATERMARK,
+                progress_cb=collector_progress,
+                on_provider_failure=self._provider_failure_callback(
+                    asyncio.get_running_loop(),
                     "collector",
-                    "collector_phase",
-                    text,
-                    phase=phase,
-                    **payload,
-                )
+                    model_role="搜集模型",
+                ),
+            )
 
-            added = await collector.refill(session, task, LOW_WATERMARK, progress_cb=collector_progress)
-
-            # FOFA 账号连续无效达阈值 → 自动暂停任务，不再空转刷无效请求。
+            # 测绘引擎账号连续无效达阈值 → 自动暂停任务，不再空转刷无效请求。
             fofa_fail = int((task.fofa_config or {}).get("fofa_auth_fail_count", 0))
             if FOFA_AUTH_FAIL_PAUSE_THRESHOLD and fofa_fail >= FOFA_AUTH_FAIL_PAUSE_THRESHOLD:
                 last_err = (task.fofa_config or {}).get("last_fofa_error", "")
-                reason = f"FOFA 账号连续 {fofa_fail} 次无效，已自动暂停任务，请检查/更换 FOFA key 后重新启动"
+                from app.engines.sync import engine_display_name
+                disp = engine_display_name(resolve_engine_name(task))
+                reason = f"{disp} 账号连续 {fofa_fail} 次无效，已自动暂停任务，请检查/更换 {disp} key 后重新启动"
+                if await self._committed_status_halted():
+                    return
                 task.status = "paused"
                 await session.commit()
                 await self._log(session, "orchestrator", "auto_paused", f"{reason}（最后错误：{last_err}）",
@@ -460,12 +884,16 @@ class TaskRunner:
                 await self.pause(reason)
                 return
 
-            # FOFA 每日额度耗尽，连续 12 次（约 12 小时）未恢复 → 自动暂停任务。
+            # 测绘引擎每日额度耗尽，连续 12 次（约 12 小时）未恢复 → 自动暂停任务。
             # 适合挂机过夜：额度恢复则自动继续搜集；12 小时都没恢复才停。
             if (task.fofa_config or {}).get("daily_limit_exhausted"):
                 dl_count = int((task.fofa_config or {}).get("daily_limit_count", 0))
                 last_err = (task.fofa_config or {}).get("last_fofa_error", "")
-                reason = f"FOFA 每日额度耗尽，连续 {dl_count} 次（约 {dl_count} 小时）未恢复，已自动暂停任务"
+                from app.engines.sync import engine_display_name
+                disp = engine_display_name(resolve_engine_name(task))
+                reason = f"{disp} 每日额度耗尽，连续 {dl_count} 次（约 {dl_count} 小时）未恢复，已自动暂停任务"
+                if await self._committed_status_halted():
+                    return
                 task.status = "paused"
                 await session.commit()
                 await self._log(session, "orchestrator", "auto_paused", f"{reason}（最后错误：{last_err}）",
@@ -490,30 +918,34 @@ class TaskRunner:
                                 query=cur_q, skipped_low=skipped_low,
                                 skipped_cluster=skipped_cluster, skipped_filter=skipped_filter)
 
-            # 2. 派发前先回收：清理已完成 task + 抢救心跳超时的僵尸目标
+            # 3. 入队结束后再补一轮派发（吃掉本轮新进队列）
             self._reap_workers()
             await self._reclaim_stale(session)
             # task.concurrency 是用户在 UI 配的期望并发；worker 实际并发还受全局信号量
             # WORKER_MAX_CONCURRENCY 封顶。这里按两者取小来决定本轮 spawn 多少，避免多起
             # 的协程只是白白阻塞在 worker_sem.acquire()（表现为"配了 N 并发但没那么多在跑"）。
-            effective_cap = min(task.concurrency, WORKER_MAX_CONCURRENCY)
-            free = effective_cap - len(self._active_workers)
+            effective_cap = min(task.concurrency, _worker_limit())
+            free = min(effective_cap - len(self._active_workers), _global_worker_slots_free())
             for _ in range(max(0, free)):
                 target = await self._pop_queued(session)
                 if not target:
                     break
                 self._spawn_worker(task, target)
 
-            # 3. 派发审核（pending_review → reviewed）
+            # 4. 派发审核（pending_review → reviewed）
             await self._dispatch_reviews(session, task)
 
-            # 4. idle 标记
+            # 5. idle 标记
             queued = await self._count(session, "queued")
             # 除了 queued 和内存里的活跃 worker，还要看 DB 里有没有 assigned/scanning 的
             # 在途目标：幽灵 scanning(协程已死但状态没回收)期间不能误判 idle，否则前端显示
             # 空闲、实际还有目标虚挂，直到 reclaim(最多 ~150s)才回收——保持 running 更真实。
             inflight = await self._count_inflight(session)
             busy = bool(self._active_workers) or inflight > 0
+            # 长 tick（探活/搜集）期间用户可能已经点了停止或暂停。这里的 task.status
+            # 是本轮开头的快照，直接写成 idle/running 会把已提交的 stopped 盖回去。
+            if await self._committed_status_halted():
+                return
             if queued == 0 and not busy and task.status == "running":
                 if task.status != "idle":
                     task.status = "idle"
@@ -521,6 +953,11 @@ class TaskRunner:
             elif task.status == "idle" and (queued or busy):
                 task.status = "running"
                 await session.commit()
+            self._flush_runtime_stats()
+
+    def _flush_runtime_stats(self) -> None:
+        persist_usage(self.task_id)
+        persist_engine_usage(self.task_id)
 
     async def _count(self, session: AsyncSession, status: str) -> int:
         from sqlalchemy import func
@@ -544,36 +981,62 @@ class TaskRunner:
         # 多取一批是为了遇到同款系统正在跑/已冷却时，能跳到其它 cluster。
         loop = asyncio.get_running_loop()
         now = loop.time()
-        if self._queue_prefilter_retry_after:
-            self._queue_prefilter_retry_after = {
-                tid: until for tid, until in self._queue_prefilter_retry_after.items() if until > now
+        if self._llm_pool_retry_after > now:
+            return None
+        self._llm_pool_retry_after = 0
+        if self._llm_provider_retry_after:
+            self._llm_provider_retry_after = {
+                tid: until for tid, until in self._llm_provider_retry_after.items() if until > now
             }
         candidates = (await session.execute(
-            select(Target).where(Target.task_id == self.task_id, Target.status == "queued")
+            select(Target).where(Target.task_id == self.task_id, ready_queue_clause())
             .order_by(Target.priority_score.desc(), Target.created_at).limit(QUEUE_DISPATCH_CANDIDATE_LIMIT)
         )).scalars().all()
         if not candidates:
             return None
 
-        all_targets = (await session.execute(
-            select(Target).where(
-                Target.task_id == self.task_id,
-                Target.status.in_(["queued", "assigned", "scanning", "dead", "skipped"]),
+        # 是否真的需要簇状态：仅当【非企业】且本批存在“受同款簇冷却/并发限流”的候选时才需要。
+        # 企业模式、或本批候选全是 manual/深挖/单站时，下面的全表 load + O(总目标数) 遍历
+        # 结果永远不会被读取（见下方按目标的同款簇冷却/并发限流守卫），此处直接短路，避免长跑越跑越慢。
+        need_cluster = (not self._is_enterprise) and any(
+            (not t.deepen_context and t.source != "manual"
+             and not site_collab.is_site_source(t.source)
+             and target_cluster.target_cluster_key(t.host or t.url, t.title, t.org))
+            for t in candidates
+        )
+        if need_cluster:
+            cluster_cols = (
+                Target.host, Target.url, Target.title, Target.org,
+                Target.status, Target.verdict, Target.dead_reason, Target.last_error,
             )
-        )).scalars().all()
-        cluster_state = self._cluster_state(all_targets)
-        active_clusters = {
-            target_cluster.target_cluster_key(t.host or t.url, t.title, t.org)
-            for t in all_targets
-            if t.status in ("assigned", "scanning")
-        }
-        active_clusters.discard("")
+            inflight_rows = (await session.execute(
+                select(*cluster_cols).where(
+                    Target.task_id == self.task_id,
+                    Target.status.in_(["assigned", "scanning"]),
+                )
+            )).all()
+            history_rows = (await session.execute(
+                select(*cluster_cols).where(
+                    Target.task_id == self.task_id,
+                    Target.status.in_(["dead", "skipped"]),
+                ).order_by(Target.updated_at.desc()).limit(QUEUE_CLUSTER_HISTORY_LIMIT)
+            )).all()
+            all_targets = [*candidates, *inflight_rows, *history_rows]
+            cluster_state = self._cluster_state(all_targets)
+            active_clusters = {
+                target_cluster.target_cluster_key(t.host or t.url, t.title, t.org)
+                for t in inflight_rows
+            }
+            active_clusters.discard("")
+        else:
+            cluster_state = {}
+            active_clusters = set()
 
         skipped_cooldown = 0
         eligible: list[Target] = []
         dep_map = {t.id: t for t in all_targets}
         for target in candidates:
-            if self._queue_prefilter_retry_after.get(target.id, 0) > now:
+            if self._llm_provider_retry_after.get(target.id, 0) > now:
                 continue
             # WUMI 串行链：依赖的同任务目标还没完成 → 暂缓派发；依赖都已结束（或已不在
             # 队列/在途集合里，即 done）→ 清空 depends_on 放行。
@@ -620,18 +1083,22 @@ class TaskRunner:
 
         removed_unreachable = 0
         skipped_low_success = 0
+        skipped_loopback = 0
         deferred_transient = 0
+        exhausted_transient = 0
         selected: tuple[Target, dict] | None = None
         # 小批探活：不必每次把最多 120 个候选全探完才派发一个 worker。
         # 高分优先的小批里一旦找到可打目标就立刻返回，剩余候选留给下一轮，
         # 避免一堆慢/死站把空闲 worker 卡在调度阶段。
+        # 探活走网络。先提交，别让读快照横跨这几秒。
+        await session.commit()
         for i in range(0, len(eligible), QUEUE_LIVENESS_BATCH_SIZE):
             batch = eligible[i:i + QUEUE_LIVENESS_BATCH_SIZE]
             liveness = await self._probe_queued_liveness(batch)
             for target in batch:
                 probe = liveness.get(target.id) or {"alive": False}
                 if not probe.get("alive"):
-                    self._queue_prefilter_retry_after.pop(target.id, None)
+                    target.prefilter_retry_at = None
                     target.status = "dead"
                     target.verdict = "unreachable"
                     target.assigned_worker = ""
@@ -643,17 +1110,23 @@ class TaskRunner:
 
                 skip_reason = self._low_success_skip_reason(target, probe)
                 if skip_reason:
-                    if self._is_transient_prefilter_reason(skip_reason):
-                        self._queue_prefilter_retry_after[target.id] = now + QUEUE_TRANSIENT_PREFILTER_COOLDOWN
-                        target.status = "queued"
-                        target.verdict = ""
+                    if "回环" in skip_reason:
+                        target.prefilter_retry_at = None
+                        target.status = "skipped"
+                        target.verdict = "skip_loopback"
                         target.assigned_worker = ""
                         target.heartbeat_at = None
-                        target.last_error = skip_reason[:500]
-                        target.dead_reason = ""
-                        deferred_transient += 1
+                        target.last_error = ""
+                        target.dead_reason = skip_reason[:300]
+                        skipped_loopback += 1
                         continue
-                    self._queue_prefilter_retry_after.pop(target.id, None)
+                    if self._is_transient_prefilter_reason(skip_reason):
+                        if self._defer_transient_prefilter(target, skip_reason):
+                            deferred_transient += 1
+                        else:
+                            exhausted_transient += 1
+                        continue
+                    target.prefilter_retry_at = None
                     target.status = "skipped"
                     target.verdict = "skip_low_success"
                     target.assigned_worker = ""
@@ -671,7 +1144,8 @@ class TaskRunner:
 
         if selected:
             target, probe = selected
-            self._queue_prefilter_retry_after.pop(target.id, None)
+            target.prefilter_retry_at = None
+            target.prefilter_fail_count = 0
             target.status = "assigned"
             target.assigned_worker = f"w-{target.id[:8]}"
             target.heartbeat_at = _now()
@@ -693,6 +1167,12 @@ class TaskRunner:
                     f"派发前跳过 {skipped_low_success} 个低成功率目标",
                     level="warn", skipped=skipped_low_success,
                 )
+            if skipped_loopback:
+                await self._log(
+                    session, "orchestrator", "target_loopback_skip",
+                    f"派发前跳过 {skipped_loopback} 个回环地址目标",
+                    level="warn", skipped=skipped_loopback,
+                )
             if deferred_transient:
                 await self._log(
                     session, "orchestrator", "target_prefilter_defer",
@@ -700,8 +1180,12 @@ class TaskRunner:
                     level="info", deferred=deferred_transient,
                     cooldown_seconds=QUEUE_TRANSIENT_PREFILTER_COOLDOWN,
                 )
+            await self._log_prefilter_exhausted(session, exhausted_transient)
             return target
 
+        if exhausted_transient:
+            await session.commit()
+            await self._log_prefilter_exhausted(session, exhausted_transient)
         if skipped_cooldown:
             await session.commit()
             await self._log(
@@ -723,6 +1207,13 @@ class TaskRunner:
                 f"派发前跳过 {skipped_low_success} 个低成功率目标",
                 level="warn", skipped=skipped_low_success,
             )
+        if skipped_loopback:
+            await session.commit()
+            await self._log(
+                session, "orchestrator", "target_loopback_skip",
+                f"派发前跳过 {skipped_loopback} 个回环地址目标",
+                level="warn", skipped=skipped_loopback,
+            )
         if deferred_transient:
             await session.commit()
             await self._log(
@@ -732,6 +1223,38 @@ class TaskRunner:
                 cooldown_seconds=QUEUE_TRANSIENT_PREFILTER_COOLDOWN,
             )
         return None
+
+    @staticmethod
+    def _defer_transient_prefilter(target: Target, reason: str) -> bool:
+        """连续临时 5xx 有上限。未超限保持 queued 并写入冷却；超限进硬骨头，不算无漏洞。"""
+        target.prefilter_fail_count = int(target.prefilter_fail_count or 0) + 1
+        target.assigned_worker = ""
+        target.heartbeat_at = None
+        target.last_error = reason[:500]
+        if target.prefilter_fail_count >= QUEUE_TRANSIENT_PREFILTER_MAX_FAILURES:
+            target.status = "dead"
+            target.verdict = "prefilter_retry_exhausted"
+            target.prefilter_retry_at = None
+            target.dead_reason = (
+                f"派发前服务异常连续 {target.prefilter_fail_count} 次，停止自动重试；"
+                f"未完成漏洞检测。{reason}"
+            )[:300]
+            return False
+        target.status = "queued"
+        target.verdict = ""
+        target.dead_reason = ""
+        target.prefilter_retry_at = utc_naive_now() + timedelta(seconds=QUEUE_TRANSIENT_PREFILTER_COOLDOWN)
+        return True
+
+    async def _log_prefilter_exhausted(self, session: AsyncSession, count: int) -> None:
+        if not count:
+            return
+        await self._log(
+            session, "orchestrator", "target_prefilter_exhausted",
+            f"{count} 个目标服务异常重试达到上限，转入硬骨头库（未完成漏洞检测）",
+            level="warn", exhausted=count,
+            max_failures=QUEUE_TRANSIENT_PREFILTER_MAX_FAILURES,
+        )
 
     async def _probe_queued_liveness(self, targets: list[Target]) -> dict[str, dict]:
         if not targets:
@@ -780,6 +1303,12 @@ class TaskRunner:
 
     @staticmethod
     def _low_success_skip_reason(target: Target, probe: dict) -> str:
+        # 回环永不豁免：手动清单 / 单站 / 通杀也不能打到 AutoHunter 自己（Issue #49）。
+        if prefilter.is_loopback_target(target.host) or prefilter.is_loopback_target(target.url):
+            return prefilter.LOOPBACK_SKIP_REASON
+        probe_reason = str(probe.get("reason") or "")
+        if probe.get("skip") and "回环" in probe_reason:
+            return probe_reason
         if not QUEUE_LOW_SUCCESS_SKIP:
             return ""
         # 定向深挖和通杀验证目标是明确有线索的例外，不因低分/静态特征提前拦。
@@ -864,12 +1393,14 @@ class TaskRunner:
         self._worker_cancel_events[target.id] = cancel_event
         t = asyncio.create_task(self._run_worker(task.id, target.id, target.url, cancel_event))
         self._active_workers[target.id] = t
+        _GLOBAL_WORKER_TASKS.add(t)
 
     def _reap_workers(self) -> None:
         done = [tid for tid, t in self._active_workers.items() if t.done()]
         for tid in done:
             task = self._active_workers.pop(tid, None)
             if task:
+                _GLOBAL_WORKER_TASKS.discard(task)
                 # 关键：worker 协程若异常死亡，绝不静默吞掉——记后端日志留痕，
                 # 否则又会出现「worker 挖到一半莫名其妙消失」且无从追查。
                 try:
@@ -938,10 +1469,12 @@ class TaskRunner:
 
     async def pause(self, reason: str = "任务暂停") -> None:
         """暂停调度并收回正在跑的 worker。已进入同步调用的线程会收到取消标记，结果不再落库。"""
+        self._flush_runtime_stats()
         await self._cancel_active_workers(f"{reason}：运行中 worker 已取消并回队")
 
     async def stop(self, reason: str = "任务停止") -> None:
         """停止 runner，并取消 worker/reviewer/killsweep 的后续落库。"""
+        self._flush_runtime_stats()
         self._stop.set()
         await self._cancel_active_workers(f"{reason}：运行中 worker 已取消并回队")
         self._cancel_review_tasks(reason)
@@ -960,28 +1493,69 @@ class TaskRunner:
                 task.cancel()
             self._live.pop(tid, None)
 
+        try:
+            async with SessionLocal() as session:
+                rows = (await session.execute(
+                    select(Target).where(Target.task_id == self.task_id, Target.id.in_(target_ids))
+                )).scalars().all()
+                for tgt in rows:
+                    if tgt.status in ("assigned", "scanning"):
+                        tgt.status = "queued"
+                        tgt.verdict = ""
+                        tgt.assigned_worker = ""
+                        tgt.heartbeat_at = None
+                        tgt.last_error = reason[:500]
+                        tgt.dead_reason = ""
+                await session.commit()
+                await self._log(
+                    session, "orchestrator", "workers_cancelled",
+                    f"{reason}，已收回 {len(rows)} 个目标",
+                    level="warn", count=len(rows),
+                )
+        except Exception:
+            # 回队写库失败不能挡住停止。协程已经 cancel，状态接口仍要能返回。
+            logger.exception("TaskRunner[%s] failed to requeue cancelled workers", self.task_id)
+        finally:
+            self._active_workers.clear()
+            for tid in target_ids:
+                self._worker_cancel_events.pop(tid, None)
+
+    async def skip_target(self, target_id: str, reason: str = "用户手动删除该目标") -> dict:
+        """人工从看板删除某个目标：取消其在跑 worker（若有），并把目标标记 skipped——
+        使其不再被派发、回队或被 collector 重新收集。仅影响本任务的目标列表。
+
+        依赖 _cancelled_targets：被取消 worker 的迟到结果在 _run_worker_inner 里会被丢弃、
+        不会把 skipped 覆盖回 queued/done（已挖到的 findings 仍由 salvage 单独保住，不丢洞）。
+        """
         async with SessionLocal() as session:
-            rows = (await session.execute(
-                select(Target).where(Target.task_id == self.task_id, Target.id.in_(target_ids))
-            )).scalars().all()
-            for tgt in rows:
-                if tgt.status in ("assigned", "scanning"):
-                    tgt.status = "queued"
-                    tgt.verdict = ""
-                    tgt.assigned_worker = ""
-                    tgt.heartbeat_at = None
-                    tgt.last_error = reason[:500]
-                    tgt.dead_reason = ""
+            tgt = await session.get(Target, target_id)
+            if not tgt or tgt.task_id != self.task_id:
+                return {"ok": False, "error": "目标不存在或不属于该任务"}
+            host = tgt.host or tgt.url or target_id
+            # 1) 取消在跑 worker（若有）：标记 cancelled + 触发 cancel_event + 取消协程 + 清活态
+            self._cancelled_targets.add(target_id)
+            if ev := self._worker_cancel_events.get(target_id):
+                ev.set()
+            if t := self._active_workers.pop(target_id, None):
+                t.cancel()
+            self._live.pop(target_id, None)
+            self._worker_last_activity.pop(target_id, None)
+            self._worker_cancel_events.pop(target_id, None)
+            # 2) 标 skipped：_pop_queued 只取 queued，故不再派发；collector 的 seen 含 skipped，
+            #    故不会被重新收集回来（这正是“回收完还继续跑”的修复点）。
+            tgt.status = "skipped"
+            tgt.verdict = "user_skipped"
+            tgt.assigned_worker = ""
+            tgt.heartbeat_at = None
+            tgt.dead_reason = (reason or "用户手动删除")[:300]
+            tgt.last_error = ""
             await session.commit()
             await self._log(
-                session, "orchestrator", "workers_cancelled",
-                f"{reason}，已收回 {len(rows)} 个目标",
-                level="warn", count=len(rows),
+                session, "orchestrator", "target_skipped",
+                f"用户从看板删除目标 {host}，已跳过（取消挖掘，不再派发/回队/收集）",
+                level="warn", target_id=target_id, host=host,
             )
-
-        self._active_workers.clear()
-        for tid in target_ids:
-            self._worker_cancel_events.pop(tid, None)
+        return {"ok": True, "target_id": target_id, "host": host}
 
     def _cancel_review_tasks(self, reason: str) -> None:
         for finding_id, task in list(self._review_tasks.items()):
@@ -1007,6 +1581,7 @@ class TaskRunner:
         self._escalation_tasks.clear()
         self._escalation_inflight.clear()
         self._escalation_cancel_events.clear()
+        self._live_escalations.clear()
 
     def _queue_or_dead_after_attempt(self, tgt: Target, reason: str) -> bool:
         """失败/恢复后的统一回队策略。返回 True=回队，False=终态 dead。
@@ -1279,7 +1854,7 @@ class TaskRunner:
         # follow-up 自己也会上报 coverage，避免无限派生。
         if (tgt.source or "").startswith("site_f"):
             return 0
-        base_url = tgt.url or (f"https://{tgt.host}" if tgt.host else "")
+        base_url = tgt.url or (f"https://{_bracket_ipv6_host(tgt.host)}" if tgt.host else "")
         specs = site_collab.followup_specs_from_coverage(coverage_items, base_url=base_url, max_specs=8)
         if not specs:
             return 0
@@ -1309,6 +1884,8 @@ class TaskRunner:
                         status="queued",
                         priority_score=float(spec.get("priority") or site_collab.FOCUSED_ROUTE.priority),
                         priority_reason=reason,
+                        leaked_creds=tgt.leaked_creds,
+                        auth_context=tgt.auth_context,
                     ))
             except IntegrityError:
                 # 并发：两条 discovery worker 同时派生撞了同一 site_f 编号，跳过，
@@ -1355,6 +1932,8 @@ class TaskRunner:
                         status="queued",
                         priority_score=troute.priority,
                         priority_reason=site_collab.route_reason(troute),
+                        leaked_creds=tgt.leaked_creds,
+                        auth_context=tgt.auth_context,
                     ))
             except IntegrityError:
                 # 并发：另一条 discovery worker 已派过同款主题路线，跳过。
@@ -1375,6 +1954,7 @@ class TaskRunner:
             self._worker_last_activity.pop(target_id, None)
             self._worker_llm_wait.pop(target_id, None)
             self._worker_cancel_events.pop(target_id, None)
+            self._schedule_prune_target_traces(task_id, target_id)
             raise
         except Exception as e:
             # 关键兜底：setup 阶段(建上下文/查重/取LLM/信号量)或任何未捕获异常，
@@ -1405,6 +1985,7 @@ class TaskRunner:
             except Exception:
                 logger.warning("TaskRunner[%s] worker crash persist failed target=%s",
                                self.task_id, target_id[:8])
+            self._schedule_prune_target_traces(task_id, target_id)
 
     async def _run_worker_inner(self, task_id: str, target_id: str, url: str,
                                 cancel_event: threading.Event) -> None:
@@ -1427,6 +2008,12 @@ class TaskRunner:
             st["last_activity_at"] = _now_iso()
             if "round" in data:
                 st["round"] = data["round"]
+            if data.get("model"):
+                st["model"] = data["model"]
+            if data.get("base_url"):
+                st["model_base_url"] = data["base_url"]
+            if data.get("model_role"):
+                st["model_role"] = data["model_role"]
             if kind == "tool_http":
                 st["action"] = f"HTTP {data.get('method','GET')} {data.get('url','')}"
             elif kind == "tool_shell":
@@ -1439,6 +2026,8 @@ class TaskRunner:
                 st["action"] = f"工具异常: {data.get('tool','')}"
             elif kind == "worker_thought":
                 st["action"] = "💭 " + (data.get("text") or "")[:120]
+            elif kind == "worker_directive":
+                st["action"] = "🎛 执行人工指令: " + (data.get("text") or "")[:100]
             elif kind == "llm_round_start":
                 st["action"] = "LLM 思考中…"
             elif kind == "llm_error":
@@ -1482,20 +2071,37 @@ class TaskRunner:
                 if cancel_event.is_set():
                     return
                 try:
+                    payload = {
+                        **(data or {}),
+                        **self._llm_payload(llm, "挖掘模型"),
+                    }
                     # finding_submitted 携带完整 finding：实时落库（不丢洞），并从看板推送里剥离大字段。
-                    finding_payload = data.pop("finding", None) if kind == "finding_submitted" else None
+                    finding_payload = payload.pop("finding", None) if kind == "finding_submitted" else None
                     if finding_payload:
+                        # submit 当下的 selected_provider 写入洞记录，端点池切换后仍可追溯
+                        llm_meta = self._llm_payload(llm, "挖掘模型")
+                        finding_payload = {
+                            **finding_payload,
+                            "_llm_model": llm_meta.get("model") or "",
+                            "_llm_base_url": llm_meta.get("base_url") or "",
+                        }
                         ft = asyncio.create_task(
                             self._persist_single_finding(task_id, target_id, finding_payload)
                         )
                         # 观测异常：finding 实时落库失败必须留痕，否则真洞可能静默丢失。
                         ft.add_done_callback(lambda f: _log_bg_task_exc(f, "persist_single_finding"))
                     if kind == "auth_status":
-                        at = asyncio.create_task(self._persist_auth_status(target_id, dict(data)))
+                        at = asyncio.create_task(self._persist_auth_status(target_id, dict(payload)))
                         at.add_done_callback(lambda f: _log_bg_task_exc(f, "persist_auth_status"))
-                    _update_live(kind, data)
+                    if kind in _WORKER_TRACE_KINDS:
+                        tr = asyncio.create_task(
+                            self._persist_worker_trace(task_id, target_id, kind, dict(payload))
+                        )
+                        tr.add_done_callback(lambda f: _log_bg_task_exc(f, "persist_worker_trace"))
+                    _update_live(kind, payload)
                     pt = asyncio.create_task(bus.publish(
-                        task_id, {"agent": "worker", "kind": kind, "target_id": target_id, **data}))
+                        task_id, {"agent": "worker", "kind": kind, "target_id": target_id,
+                                  "ts": _now_iso(), **payload}))
                     pt.add_done_callback(lambda f: _log_bg_task_exc(f, "bus.publish"))
                 except Exception:
                     logger.warning("TaskRunner[%s] emit dispatch failed target=%s kind=%s",
@@ -1506,20 +2112,27 @@ class TaskRunner:
         target_meta: dict = {}
         duplicate_history: list[dict] = []
         src_type = "edusrc"
+        src_rules = ""
         fofa_key = ""
         fofa_base_url = ""
+        engine_name = "fofa"
         async with SessionLocal() as session:
             tgt = await session.get(Target, target_id)
             task_obj = await session.get(Task, task_id)
             if task_obj:
                 src_type = task_obj.src_type or "edusrc"
-                fofa_key = resolve_fofa_key(task_obj)
-                fofa_base_url = resolve_fofa_base_url(task_obj)
+                src_rules = task_obj.src_rules or ""
+                engine_cfg = resolve_engine_config(task_obj)
+                engine_name = engine_cfg["engine"]
+                fofa_key = engine_cfg["key"]
+                fofa_base_url = engine_cfg["base_url"]
             if tgt:
-                tgt.status = "scanning"
+                # 全局并发位还没拿到。这里标 scanning 的话，等位的目标会在看板上显示成正在挖。
+                # 保持 _pop_queued 写入的 assigned，acquire 成功后再改 scanning。
                 self._live[target_id]["score"] = tgt.priority_score
                 self._live[target_id]["score_reason"] = tgt.priority_reason
                 deepen_context = tgt.deepen_context or None
+                _backfill_target_auth(tgt, task_obj, url)
                 # 资产情报：候选归属学校/org/title，供 worker 核实并写进报告 owner
                 target_meta = {
                     "school": tgt.school or "", "org": tgt.org or "",
@@ -1588,7 +2201,16 @@ class TaskRunner:
                     self._live[target_id]["action"] = "🔁 定向深挖启动中…"
                 duplicate_history = await self._build_duplicate_history(session, task_id, tgt)
                 await session.commit()
-            llm = _llm_for_task(task_obj)
+            llm = _llm_for_task(
+                task_obj,
+                on_provider_failure=self._provider_failure_callback(
+                    loop, "worker", target_id=target_id
+                ),
+                on_provider_selected=self._provider_selected_callback(
+                    loop, target_id, "挖掘模型"
+                ),
+            )
+            self._live[target_id].update(self._llm_payload(llm, "挖掘模型"))
             prompt_version = resolve_worker_prompt_version(task_obj)
 
         worker_holder: dict[str, Worker] = {}
@@ -1599,16 +2221,22 @@ class TaskRunner:
                             duplicate_history=duplicate_history,
                             cancel_event=cancel_event, src_type=src_type,
                             fofa_key=fofa_key, fofa_base_url=fofa_base_url,
-                            prompt_version=prompt_version)
+                            engine=engine_name,
+                            prompt_version=prompt_version,
+                            src_rules=src_rules,
+                            pop_directive=lambda: self._pop_directive(target_id),
+                            task_id=task_id)
             worker_holder["worker"] = worker
             try:
                 return worker.run().model_dump(mode="json")
             finally:
                 # 正常完成的清理：只杀残留子进程，绝不 set cancel_event。
                 # （历史事故根因：这里曾调 cancel_running() 顺带 set 了 cancel_event，
-                #  导致每个正常完成的 worker 都被 L680 判成"被取消"而丢弃结果，
+                #  导致每个正常完成的 worker 都被下方 externally_cancelled 判定误判为"被取消"而丢弃结果，
                 #  findings/done 永远为 0、出洞概率暴跌。）
                 worker.executor.kill_processes()
+                with self._worker_directive_lock:
+                    self._worker_directives.pop(target_id, None)
 
         cancelled = False
         # 区分「超时」与「外部取消(pause/stop/reclaim)」：两者都会 set cancel_event(通知
@@ -1621,7 +2249,35 @@ class TaskRunner:
         # 仍在跑的情况)时才释放，避免线程未退就放行新 worker 导致池子超订。
         worker_sem = agent_semaphore("worker")
         # acquire 本身可能被取消(pause/stop)——此时还没建 heartbeat/future，无需清理。
-        await worker_sem.acquire()
+        # 并发位超时保护：幽灵线程占位时 acquire 会无限等待，worker 会永久挂在
+        # 「启动中…」且没有心跳/超时兜底（历史现象：配了并发却只有 1 个在跑）。
+        # 等不到位就把目标回队列、退出本协程，由下一轮 tick 重新派发。
+        try:
+            await asyncio.wait_for(worker_sem.acquire(), timeout=WORKER_SEM_ACQUIRE_TIMEOUT)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "[sem_wait] target=%s 等待 worker 并发位超时(%.0fs)，目标回队待重派，活跃协程=%d",
+                target_id[:8], WORKER_SEM_ACQUIRE_TIMEOUT, len(self._active_workers),
+            )
+            self._live.pop(target_id, None)
+            self._worker_last_activity.pop(target_id, None)
+            async with SessionLocal() as s2:
+                tgt = await s2.get(Target, target_id)
+                if tgt is not None and tgt.status in ("assigned", "scanning"):
+                    tgt.status = "queued"
+                    tgt.assigned_worker = ""
+                    tgt.heartbeat_at = None
+                    tgt.last_error = f"等待 worker 并发位超时({WORKER_SEM_ACQUIRE_TIMEOUT:.0f}s)，已回队"
+                    await s2.commit()
+            return
+        try:
+            async with SessionLocal() as s3:
+                scanning = await s3.get(Target, target_id)
+                if scanning is not None and scanning.status == "assigned":
+                    scanning.status = "scanning"
+                    await s3.commit()
+        except Exception:
+            logger.warning("TaskRunner[%s] 置 scanning 失败 target=%s", self.task_id, target_id[:8])
         # 心跳放在拿到并发位之后再起：确保它的生命周期与 worker_future 完全对齐，
         # 任何一条退出路径都能在下方 finally 里把它取消，杜绝心跳协程泄漏。
         heartbeat_task = asyncio.create_task(self._heartbeat_target(target_id))
@@ -1637,7 +2293,17 @@ class TaskRunner:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await heartbeat_task
             raise
-        worker_future.add_done_callback(lambda _f: worker_sem.release())
+        # 幂等释放：future 正常完成释放一次；若线程卡死（future 永不完成），由下方
+        # 超时/取消路径强制释放一次，未来线程真返回时不会重复释放导致超订。
+        _sem_released = False
+
+        def _release_sem(_f: object = None) -> None:
+            nonlocal _sem_released
+            if not _sem_released:
+                _sem_released = True
+                worker_sem.release()
+
+        worker_future.add_done_callback(_release_sem)
         try:
             # 活跃续命：worker 有持续事件就不因旧的 30min 墙钟被误杀；
             # 真正卡死则按 idle timeout 回收，活跃过久也有 max wall 兜底。
@@ -1668,11 +2334,20 @@ class TaskRunner:
             worker = worker_holder.get("worker")
             if worker:
                 worker.executor.cancel_running()
+            result = {"verdict": "timeout", "findings": [], "error": timeout_reason}
             try:
-                await asyncio.wait_for(asyncio.shield(worker_future), timeout=WORKER_CLEANUP_TIMEOUT)
+                cleaned = await asyncio.wait_for(asyncio.shield(worker_future), timeout=WORKER_CLEANUP_TIMEOUT)
+                # 超时回收后仍要保住已出洞 + 进度快照，避免「挖了一半全丢」
+                if isinstance(cleaned, dict):
+                    if cleaned.get("findings"):
+                        result["findings"] = cleaned.get("findings") or []
+                    if cleaned.get("resume_context"):
+                        result["resume_context"] = cleaned.get("resume_context") or {}
             except Exception:
                 worker_future.add_done_callback(_consume_task_exception)
-            result = {"verdict": "timeout", "findings": [], "error": timeout_reason}
+                # 线程仍卡死未返回：强制释放并发位，防止幽灵线程永久占位
+                # （线程真返回时 _release_sem 幂等，不会重复释放）。
+                _release_sem()
             async with SessionLocal() as s:
                 await self._log(s, "worker", "timeout",
                                 f"目标超时强制回收：{timeout_reason}，已触发工具子进程清理",
@@ -1685,6 +2360,7 @@ class TaskRunner:
             if worker:
                 worker.executor.cancel_running()
             worker_future.add_done_callback(_consume_task_exception)
+            _release_sem()
         except Exception as e:
             result = {"verdict": "error", "findings": [], "error": str(e)}
         finally:
@@ -1725,6 +2401,7 @@ class TaskRunner:
                     await self._salvage_findings(task_id, target_id, salvage)
                 except Exception:
                     pass
+            self._schedule_prune_target_traces(task_id, target_id)
             return
         final_result = result or {"verdict": "error", "findings": []}
         final_result.setdefault("_runtime", {})
@@ -1732,8 +2409,12 @@ class TaskRunner:
             "started_at": live_snapshot.get("started_at"),
             "finished_at": _now_iso(),
             "duration_seconds": max(0.0, loop.time() - started_monotonic),
+            "model": live_snapshot.get("model") or "",
+            "base_url": live_snapshot.get("model_base_url") or live_snapshot.get("base_url") or "",
+            "model_role": live_snapshot.get("model_role") or "挖掘模型",
         })
         await self._persist_worker_result(task_id, target_id, final_result)
+        self._schedule_prune_target_traces(task_id, target_id)
 
     async def _salvage_findings(self, task_id: str, target_id: str, findings: list) -> None:
         """被取消的 worker 已发现的 findings 抢救落库（只存洞，不改目标状态）。
@@ -1769,6 +2450,7 @@ class TaskRunner:
                             kill_chain=f.get("kill_chain", []),
                             self_check=f.get("self_check", {}),
                             dedup_key=dedup_key, status="pending_review",
+                            **self._live_llm_fields(target_id),
                         ))
                     saved += 1
                 except IntegrityError:
@@ -1836,6 +2518,12 @@ class TaskRunner:
                 if duplicate:
                     return
                 dedup_key = dedup.dedup_key(target_ref, f)
+                llm_fields = self._finding_llm_fields(
+                    model=f.get("_llm_model") or f.get("llm_model") or "",
+                    base_url=f.get("_llm_base_url") or f.get("llm_base_url") or "",
+                )
+                if not llm_fields["llm_model"] and not llm_fields["llm_base_url"]:
+                    llm_fields = self._live_llm_fields(target_id)
                 try:
                     async with session.begin_nested():
                         session.add(Finding(
@@ -1850,12 +2538,14 @@ class TaskRunner:
                             kill_chain=f.get("kill_chain", []),
                             self_check=f.get("self_check", {}),
                             dedup_key=dedup_key, status="pending_review",
+                            **llm_fields,
                         ))
                     await session.commit()
                 except IntegrityError:
                     return
-                logger.info("[realtime_persist] target=%s title=%s 实时落库成功",
-                            target_id[:8], (f.get("title") or "")[:40])
+                logger.info("[realtime_persist] target=%s title=%s model=%s 实时落库成功",
+                            target_id[:8], (f.get("title") or "")[:40],
+                            llm_fields.get("llm_model") or "-")
         except Exception:
             logger.warning("[realtime_persist] target=%s 实时落库失败（整轮 result 仍会兜底）",
                             target_id[:8], exc_info=True)
@@ -1977,6 +2667,12 @@ class TaskRunner:
             findings = result.get("findings", [])
             error_text = result.get("error") or ""
             summary_text = result.get("summary") or ""
+            failure_kind = str(result.get("failure_kind") or "").strip()
+            provider_cooldown = (
+                verdict == Verdict.error.value
+                and not findings
+                and result.get("failure_kind") == "provider_cooldown"
+            )
             auto_converged = (
                 verdict == Verdict.no_vuln.value
                 and not findings
@@ -1994,7 +2690,15 @@ class TaskRunner:
             transient_llm_error = (
                 verdict == Verdict.error.value
                 and not findings
-                and self._is_transient_worker_error(error_text)
+                and not provider_cooldown
+                and (
+                    failure_kind in {
+                        "model_behavior", "tool_argument",
+                        "rate_limit", "timeout", "network", "upstream",
+                        "blocked", "unknown",
+                    }
+                    or self._is_transient_worker_error(error_text)
+                )
             )
             # 自动深挖回火标记（worker 突破有线索时设置，用于日志）。
             auto_deepen_info = None
@@ -2012,6 +2716,24 @@ class TaskRunner:
                 if cnt > MAX_TRANSIENT_LLM_REQUEUE:
                     transient_llm_error = False
                     transient_exhausted = True
+
+            runtime = result.get("_runtime") if isinstance(result.get("_runtime"), dict) else {}
+            runtime_model = str(runtime.get("model") or "").strip()
+            runtime_base_url = str(runtime.get("base_url") or "").strip()
+            if runtime_model or runtime_base_url:
+                session.add(TaskEvent(
+                    task_id=task_id,
+                    agent="worker",
+                    kind="worker_model",
+                    level="info",
+                    message="",
+                    payload={
+                        "target_id": target_id,
+                        "model": runtime_model,
+                        "base_url": runtime_base_url,
+                        "model_role": str(runtime.get("model_role") or "挖掘模型"),
+                    },
+                ))
 
             # 落 Finding（含漏洞级去重；DB 唯一索引兜底，逐条 savepoint 容错并发重复）
             for f in findings:
@@ -2033,6 +2755,10 @@ class TaskRunner:
                             kill_chain=f.get("kill_chain", []),
                             self_check=f.get("self_check", {}),
                             dedup_key=dedup_key, status="pending_review",
+                            **self._finding_llm_fields(
+                                model=f.get("_llm_model") or f.get("llm_model") or runtime_model,
+                                base_url=f.get("_llm_base_url") or f.get("llm_base_url") or runtime_base_url,
+                            ),
                         ))
                 except IntegrityError:
                     continue  # 唯一索引拦下并发/重复，跳过即可
@@ -2118,7 +2844,24 @@ class TaskRunner:
                 tgt.heartbeat_at = None
                 tgt.last_error = error_text[:500]
                 tgt.dead_reason = ""
+                self._apply_resume_context(tgt, result)
                 await self._stop_task_for_quota(session, error_text, target_id=target_id)
+            elif provider_cooldown:
+                retry_after = max(1, int(result.get("retry_after_seconds") or 0))
+                self._llm_provider_retry_after[target_id] = (
+                    asyncio.get_running_loop().time() + retry_after
+                )
+                self._llm_pool_retry_after = max(
+                    self._llm_pool_retry_after,
+                    asyncio.get_running_loop().time() + retry_after,
+                )
+                tgt.verdict = ""
+                tgt.status = "queued"
+                tgt.assigned_worker = ""
+                tgt.heartbeat_at = None
+                tgt.last_error = error_text[:500]
+                tgt.dead_reason = ""
+                self._apply_resume_context(tgt, result)
             elif transient_llm_error:
                 tgt.verdict = ""
                 tgt.status = "queued"
@@ -2126,6 +2869,7 @@ class TaskRunner:
                 tgt.heartbeat_at = None
                 tgt.last_error = error_text[:500]
                 tgt.dead_reason = ""
+                self._apply_resume_context(tgt, result)
             else:
                 tgt.verdict = verdict
             # WUMI 串行链（depends_on）：worker 需要别的目标先完成（如先拿 A 的 token 再打 B）。
@@ -2153,6 +2897,8 @@ class TaskRunner:
                 pass
             elif quota_llm_error:
                 pass
+            elif provider_cooldown:
+                pass
             elif transient_llm_error:
                 pass
             elif verdict == Verdict.found.value or findings:
@@ -2163,7 +2909,7 @@ class TaskRunner:
                 tgt.dead_reason = ""
             elif verdict == Verdict.no_vuln.value:
                 # 自动深挖回火：worker 突破了入口但没打穿，给了 deepen_lead → 带定向指令再派一轮
-                # （复用 deepen_count + DEEPEN_CAP 防死循环；优先于收敛/重试/dead）。
+                # （复用 deepen_count + 任务 deepen_cap 防死循环；优先于收敛/重试/dead）。
                 deepen_lead = (result.get("deepen_lead") or "").strip()
                 no_vuln_retry_reason = self._no_vuln_retry_reason(tgt)
                 # WUMI 前沿驱动：DEEPEN_CAP 用满后，只要 coverage 还有未测端点且未到前沿轮次上限，
@@ -2186,15 +2932,21 @@ class TaskRunner:
                         )
                     except Exception:
                         recheck_decision = {"go": False}
+                task_row = await session.get(Task, task_id)
+                cap = deepen_cap_for(task_row)
                 if (_is_actionable_worker_deepen_lead(deepen_lead) and verdict == Verdict.no_vuln.value
-                        and tgt.deepen_count < DEEPEN_CAP):
+                        and tgt.deepen_count < cap):
+                    _prev_dctx = tgt.deepen_context or {}
+                    _prev_origin_fid = _prev_dctx.get("from_finding_id") or ""
+                    _prev_origin_src = _prev_dctx.get("source") or ""
                     tgt.deepen_context = {
                         "directive": deepen_lead,
                         "vuln_type": "",
                         "original_title": "",
                         "original_summary": summary_text[:1000],
-                        "from_finding_id": "",
-                        "source": "worker_lead",
+                        # 链式深挖时携带上一轮 AI/人工深挖的前身 finding，使终态救回仍能定位原始线索
+                        "from_finding_id": _prev_origin_fid,
+                        "source": _prev_origin_src if _prev_origin_src in ("ai", "user") else "worker_lead",
                     }
                     tgt.deepen_count += 1
                     tgt.verdict = ""
@@ -2231,7 +2983,7 @@ class TaskRunner:
                     except Exception:
                         pass
                     auto_deepen_info = (tgt.host, 0, _fd[:120])
-                elif recheck_decision.get("go") and tgt.deepen_count < DEEPEN_CAP:
+                elif recheck_decision.get("go") and tgt.deepen_count < cap:
                     _rd = str(recheck_decision.get("directive") or "")
                     tgt.deepen_context = {
                         "directive": _rd,
@@ -2293,6 +3045,7 @@ class TaskRunner:
                     tgt.heartbeat_at = None
                     tgt.last_error = (result.get("error") or summary_text or "worker 超时，回队重试")[:500]
                     tgt.dead_reason = ""
+                    self._apply_resume_context(tgt, result)
                     worker_requeue_info = (tgt.host, "worker 超时", tgt.retry_count)
                 else:
                     tgt.status = "dead"
@@ -2318,6 +3071,16 @@ class TaskRunner:
             # 目标已离开「持续临时错误」状态（成功/无果/置dead），清理回队计数避免泄漏累积。
             if not transient_llm_error:
                 self._transient_llm_requeue.pop(target_id, None)
+            # LLM 端点池：本目标退出冷却态时清理其任务级 retry_after（PR #12）。
+            if not provider_cooldown:
+                self._llm_provider_retry_after.pop(target_id, None)
+            # 深挖回炉终态救回：目标已置 dead 且本轮没产出可替代的新 finding 时，把被
+            # superseded 的深挖前身复位为可人工复审——避免「AI 判定值得深挖」的好线索在
+            # 深挖没打穿后永久沉底、对所有人工面板不可见（对应问题：打回深挖未升级丢洞）。
+            revived_origin_fid = None
+            produced_new_finding = (verdict == Verdict.found.value) or bool(findings)
+            if tgt.status == "dead" and not produced_new_finding:
+                revived_origin_fid = await self._revive_deepen_origin(session, tgt)
             await session.commit()
             if depends_deferred:
                 await self._log(session, "orchestrator", "target_dependency_wait",
@@ -2337,6 +3100,15 @@ class TaskRunner:
                 await self._log(session, "orchestrator", "quota_stop",
                                 f"LLM/API 额度不足，任务已自动停止: {error_text[:120]}",
                                 level="error", target_id=target_id, verdict="quota_stop", findings=0)
+            elif provider_cooldown:
+                retry_after = max(1, int(result.get("retry_after_seconds") or 0))
+                task_row = await session.get(Task, self.task_id)
+                pool_mode = resolve_llm_runtime_mode(task_row) == "pool"
+                cooldown_label = "模型端点池冷却" if pool_mode else "LLM 暂时不可用"
+                await self._log(session, "worker", "target_requeued",
+                                f"目标 {tgt.host} 因{cooldown_label}回队，约 {retry_after} 秒后重试: "
+                                f"{error_text[:120]}",
+                                level="warn", target_id=target_id, verdict="retry", findings=0)
             elif transient_llm_error:
                 await self._log(session, "worker", "target_requeued",
                                 f"目标 {tgt.host} 因临时 LLM 错误回队列(第 "
@@ -2356,6 +3128,64 @@ class TaskRunner:
                 await self._log(session, "worker", "target_done",
                                 f"目标 {tgt.host} 完成: {verdict}, {len(findings)} 个漏洞",
                                 target_id=target_id, verdict=verdict, findings=len(findings))
+            if revived_origin_fid:
+                await self._log(session, "orchestrator", "deepen_origin_revived",
+                                f"目标 {tgt.host} 深挖回炉未升级，已复位原线索到「AI 未采纳」归档供人工复审",
+                                level="info", target_id=target_id, finding_id=revived_origin_fid)
+
+    async def _revive_deepen_origin(self, session: AsyncSession, tgt: Target) -> str | None:
+        """深挖回炉走到终态(dead)且本轮未产出可替代的新 finding 时，把原始被 superseded 的
+        finding 复位为可人工复审。仅处理 AI/人工深挖来源(deepen_context 带 from_finding_id)；
+        worker_lead 自动深挖无前身 finding，不涉及。返回被复活的 finding_id 或 None。"""
+        dctx = tgt.deepen_context or {}
+        origin_fid = (dctx.get("from_finding_id") or "").strip()
+        origin_src = (dctx.get("source") or "").strip()
+        if not origin_fid or origin_src not in ("ai", "user"):
+            return None
+        origin = await session.get(Finding, origin_fid)
+        if origin is None or origin.status != "superseded":
+            return None
+        # superseded→reviewed：落进「AI 未采纳」归档(深挖未果·置顶)，可一键恢复到复审队列
+        origin.status = "reviewed"
+        orv = (await session.execute(
+            select(Review).where(Review.finding_id == origin_fid)
+        )).scalar_one_or_none()
+        if orv is not None:
+            orv.reviewer_notes = (
+                (orv.reviewer_notes or "").rstrip()
+                + "\n[系统] 深挖回炉未升级，已复位原线索为可人工复审（深挖未果，疑似好洞）。"
+            ).strip()
+        return origin_fid
+
+    @staticmethod
+    def _apply_resume_context(tgt: Target, result: dict) -> None:
+        """LLM 中断回队时，把 worker 进度快照写入 deepen_context，下一轮续挖。"""
+        resume = result.get("resume_context") if isinstance(result.get("resume_context"), dict) else {}
+        if not resume:
+            return
+        prev = dict(tgt.deepen_context or {})
+        cookies = resume.get("session_cookies") if isinstance(resume.get("session_cookies"), dict) else {}
+        headers = resume.get("session_headers") if isinstance(resume.get("session_headers"), dict) else {}
+        notes = str(resume.get("worker_notes") or "")[:4000]
+        directive = str(
+            resume.get("directive")
+            or prev.get("directive")
+            or "上一轮因 LLM 中断，请从工作笔记与会话态继续，不要从头泛扫。"
+        )[:2000]
+        tgt.deepen_context = {
+            "directive": directive,
+            "vuln_type": prev.get("vuln_type") or "",
+            "original_title": prev.get("original_title") or "LLM中断续挖",
+            "original_summary": str(
+                resume.get("original_summary") or notes or prev.get("original_summary") or ""
+            )[:1000],
+            "from_finding_id": prev.get("from_finding_id") or "",
+            "source": "llm_interrupt",
+            "worker_notes": notes,
+            "session_cookies": cookies,
+            "session_headers": headers,
+            "rounds_done": int(resume.get("rounds_done") or 0),
+        }
 
     async def _resolve_depends_on(self, session, task_id: str, tgt: Target, raw) -> list[dict]:
         """解析 worker 在 finish.depends_on 里声明的依赖，返回仍未完成的同任务目标。
@@ -2397,22 +3227,23 @@ class TaskRunner:
     @staticmethod
     def _is_transient_worker_error(error: str) -> bool:
         text = (error or "").lower()
-        if not any(k in text for k in ("llm 调用失败", "llm 请求", "llm 网络", "llm 上游")):
+        if not any(k in text for k in ("llm 调用失败", "llm 请求", "llm 网络", "llm 上游", "llm 端点")):
             return False
         if TaskRunner._is_quota_error(error):
             return False
-        if any(k in text for k in ("api key", "unauthorized", "无效", "无权限", "invalid")):
+        if any(k in text for k in ("api key", "unauthorized", "无权限", "invalid api")):
             return False
         markers = (
             "rate limit", "限流", "too many requests", "429",
             "timeout", "timed out", "超时",
             "network", "connection", "连接失败",
             "temporarily", "temporary", "upstream", "临时异常", "上游",
+            "冷却", "cooldown", "blocked", "策略", "cyber",
             # 模型服务偶发抽风返回的「未知错误」也是临时性的：不该消耗 retry/置 dead，
             # 否则模型一抖动就把还能挖的目标白白打死（实测 20 个目标这么死的）。
             "未知错误", "模型服务返回", "底层细节已脱敏",
         )
-        return "llm 调用失败" in text and any(m in text for m in markers)
+        return any(m in text for m in markers)
 
     @staticmethod
     def _is_quota_error(error: str) -> bool:
@@ -2457,6 +3288,12 @@ class TaskRunner:
             select(Finding).where(Finding.task_id == self.task_id, Finding.status == "pending_review").limit(5)
         )).scalars().all()
         now = asyncio.get_running_loop().time()
+        # 顺带清扫已过期的 review backoff 条目：exp<=now 与“不存在（默认 0）”在下方
+        # `.get(f.id, 0) > now` 判定里完全等价，删除是纯内存回收、100% 行为不变，
+        # 避免长任务里 _review_backoff 只增不删的慢泄漏。
+        if self._review_backoff:
+            for _expired_fid in [k for k, exp in self._review_backoff.items() if exp <= now]:
+                del self._review_backoff[_expired_fid]
         for f in pending:
             if f.id in self._review_inflight:
                 continue
@@ -2486,6 +3323,7 @@ class TaskRunner:
                 return
             task_obj = await session.get(Task, task_id)
             src_type = (task_obj.src_type if task_obj else "edusrc") or "edusrc"
+            src_rules = (task_obj.src_rules if task_obj else "") or ""
             finding_schema = FindingSchema(
                 vuln_type=f.vuln_type, title=f.title, severity_claimed=f.severity_claimed,
                 target_url=f.target_url, description=f.description, steps=f.steps,
@@ -2494,16 +3332,22 @@ class TaskRunner:
                 kill_chain=f.kill_chain or [], self_check=f.self_check or {},
                 owner=f.owner or "",
             )
-            llm = _llm_for_task(task_obj)
+            llm = _llm_for_task(
+                task_obj,
+                on_provider_failure=self._provider_failure_callback(
+                    loop, "reviewer", finding_id=finding_id
+                ),
+            )
 
         def emit(kind: str, data: dict):
             asyncio.run_coroutine_threadsafe(
-                bus.publish(task_id, {"agent": "reviewer", "kind": kind, "finding_id": finding_id, **data}),
+                bus.publish(task_id, {"agent": "reviewer", "kind": kind, "finding_id": finding_id,
+                                      "ts": _now_iso(), **data}),
                 loop,
             )
 
         def do_review() -> dict:
-            reviewer = Reviewer(llm=llm, on_event=emit, src_type=src_type)
+            reviewer = Reviewer(llm=llm, on_event=emit, src_type=src_type, src_rules=src_rules)
             return reviewer.review(finding_schema).model_dump(mode="json")
 
         review_sem = agent_semaphore("review")
@@ -2600,17 +3444,89 @@ class TaskRunner:
 
     async def _apply_deepen(self, session: AsyncSession, finding: Finding, rv: dict) -> str:
         """审核打回深挖：复用共享回炉逻辑（与人工复审「继续深挖」同一套）。"""
-        from app.agents.deepen import apply_deepen
+        from app.agents.deepen import apply_deepen, deepen_cap_for
         tgt = await session.get(Target, finding.target_id)
+        task_row = await session.get(Task, finding.task_id) if finding.task_id else None
         _ok, suffix = apply_deepen(session, finding, tgt,
-                                   rv.get("deepen_directive") or "", source="ai")
+                                   rv.get("deepen_directive") or "", source="ai",
+                                   cap=deepen_cap_for(task_row))
         return suffix
 
-    def trigger_killsweep(self, task_id: str, finding_id: str) -> bool:
-        """人工复审通过后启动通杀分析；finding 级 inflight 去重，避免重复点击。"""
+    async def _killsweep_row_for_finding(self, session: AsyncSession, finding_id: str) -> Killsweep | None:
+        return (await session.execute(
+            select(Killsweep)
+            .where(Killsweep.origin_finding_id == finding_id)
+            .order_by(Killsweep.created_at.desc())
+        )).scalars().first()
+
+    async def _upsert_killsweep_start(self, task_id: str, finding_id: str) -> str | None:
+        """通杀一开始就落库（analyzing），失败/无命中也能出现在通杀列，不必改复审状态重来。"""
+        async with SessionLocal() as session:
+            f = await session.get(Finding, finding_id)
+            if not f:
+                return None
+            row = await self._killsweep_row_for_finding(session, finding_id)
+            pending_key = f"pending:{finding_id}"
+            if row:
+                row.status = "analyzing"
+                row.notes = ""
+                row.is_killsweep = False
+                row.verified = False
+                row.verified_url = ""
+                row.affected_table = []
+                if not row.product_key or row.product_key.startswith("pending:"):
+                    row.product_key = pending_key
+                if not row.vuln_type:
+                    row.vuln_type = f.vuln_type or ""
+                if not row.vuln_summary:
+                    row.vuln_summary = f.title or ""
+                row.updated_at = _now()
+            else:
+                row = Killsweep(
+                    task_id=task_id,
+                    origin_finding_id=finding_id,
+                    product_key=pending_key,
+                    product_name="",
+                    vuln_type=f.vuln_type or "",
+                    vuln_summary=f.title or "",
+                    status="analyzing",
+                    is_killsweep=False,
+                )
+                session.add(row)
+            await session.commit()
+            await session.refresh(row)
+            task = await session.get(Task, task_id)
+            engine_name = resolve_engine_config(task).get("engine") or "fofa"
+            from app.engines.sync import engine_display_name
+            disp = engine_display_name(engine_name)
+            await self._log(
+                session, "killsweep", "killsweep_start",
+                f"通杀启动（{disp}）：{f.title or finding_id}",
+                finding_id=finding_id, killsweep_id=row.id, title=f.title or "",
+                engine=engine_name,
+            )
+            return row.id
+
+    async def _mark_killsweep(self, finding_id: str, **fields) -> None:
+        async with SessionLocal() as session:
+            row = await self._killsweep_row_for_finding(session, finding_id)
+            if not row:
+                return
+            for key, value in fields.items():
+                setattr(row, key, value)
+            row.updated_at = _now()
+            await session.commit()
+
+    async def trigger_killsweep(self, task_id: str, finding_id: str) -> bool:
+        """启动通杀分析（复审通过或通杀列手动重启）；finding 级 inflight 去重，避免重复点击。"""
         if finding_id in self._killsweep_inflight:
             return False
         self._killsweep_inflight.add(finding_id)
+        try:
+            await self._upsert_killsweep_start(task_id, finding_id)
+        except Exception:
+            self._killsweep_inflight.discard(finding_id)
+            raise
         self._killsweep_tasks[finding_id] = asyncio.create_task(self._run_killsweep(task_id, finding_id))
         return True
 
@@ -2620,9 +3536,11 @@ class TaskRunner:
         try:
             await self._run_killsweep_inner(task_id, finding_id)
         except Exception:
+            err = traceback.format_exc()[:400]
+            await self._mark_killsweep(finding_id, status="failed", notes=f"通杀分析异常: {err}")
             async with SessionLocal() as s:
                 await self._log(s, "killsweep", "error",
-                                f"通杀分析异常: {traceback.format_exc()[:400]}", level="error",
+                                f"通杀分析异常: {err}", level="error",
                                 finding_id=finding_id)
         finally:
             self._killsweep_inflight.discard(finding_id)
@@ -2636,10 +3554,13 @@ class TaskRunner:
         async with SessionLocal() as session:
             f = await session.get(Finding, finding_id)
             if not f:
+                await self._mark_killsweep(finding_id, status="failed", notes="源漏洞已不存在")
                 return
             task = await session.get(Task, task_id)
-            fofa_key = resolve_fofa_key(task)
-            fofa_base_url = resolve_fofa_base_url(task)
+            engine_cfg = resolve_engine_config(task)
+            engine_name = engine_cfg["engine"]
+            fofa_key = engine_cfg["key"]
+            fofa_base_url = engine_cfg["base_url"]
             src_type = (task.src_type if task else "edusrc") or "edusrc"
             finding_dict = {
                 "title": f.title, "vuln_type": f.vuln_type, "target_url": f.target_url,
@@ -2649,18 +3570,31 @@ class TaskRunner:
             origin_host = f.target_url
 
         if not fofa_key:
+            from app.engines.sync import engine_display_name
+            disp = engine_display_name(engine_name)
+            msg = (
+                f"无 {disp} key，跳过通杀分析（通杀圈定依赖测绘引擎，"
+                f"请在设置中为 {disp} 配置 key）"
+            )
+            await self._mark_killsweep(finding_id, status="failed", notes=msg)
             async with SessionLocal() as s:
-                await self._log(s, "killsweep", "skip", "无 FOFA key，跳过通杀分析",
-                                level="warn", finding_id=finding_id)
+                await self._log(s, "killsweep", "skip",
+                                msg, level="warn", finding_id=finding_id)
             return
 
-        llm = _llm_for_task(await self._get_task(task_id))
+        llm = _llm_for_task(
+            await self._get_task(task_id),
+            on_provider_failure=self._provider_failure_callback(
+                loop, "killsweep", finding_id=finding_id
+            ),
+        )
         cancel_event = threading.Event()
         self._killsweep_cancel_events[finding_id] = cancel_event
 
         def emit(kind: str, data: dict):
             asyncio.run_coroutine_threadsafe(
-                bus.publish(task_id, {"agent": "killsweep", "kind": kind, "finding_id": finding_id, **data}),
+                bus.publish(task_id, {"agent": "killsweep", "kind": kind, "finding_id": finding_id,
+                                      "ts": _now_iso(), **data}),
                 loop,
             )
 
@@ -2668,7 +3602,8 @@ class TaskRunner:
             hunter = KillsweepHunter(
                 finding_dict, fofa_key, llm=llm, on_event=emit,
                 src_type=src_type, cancel_event=cancel_event,
-                fofa_base_url=fofa_base_url,
+                fofa_base_url=fofa_base_url, engine=engine_name,
+                task_id=task_id,
             )
             try:
                 return hunter.run().model_dump(mode="json")
@@ -2704,6 +3639,7 @@ class TaskRunner:
         except asyncio.CancelledError:
             cancel_event.set()
             hunt_future.add_done_callback(_consume_task_exception)
+            await self._mark_killsweep(finding_id, status="cancelled", notes="通杀分析被控制面取消，未写入结果")
             async with SessionLocal() as s:
                 await self._log(s, "killsweep", "cancelled",
                                 "通杀分析被控制面取消，未写入结果",
@@ -2713,14 +3649,16 @@ class TaskRunner:
             res = {"error": str(e)}
 
         if res.get("error"):
+            err = str(res["error"])
+            await self._mark_killsweep(finding_id, status="failed", notes=err[:2000])
             async with SessionLocal() as s:
-                if self._is_quota_error(str(res["error"])):
-                    await self._stop_task_for_quota(s, str(res["error"]), finding_id=finding_id)
+                if self._is_quota_error(err):
+                    await self._stop_task_for_quota(s, err, finding_id=finding_id)
                     await self._log(s, "orchestrator", "quota_stop",
-                                    f"通杀阶段检测到 LLM/API 额度不足，任务已自动停止: {str(res['error'])[:120]}",
+                                    f"通杀阶段检测到 LLM/API 额度不足，任务已自动停止: {err[:120]}",
                                     level="error", finding_id=finding_id)
                 else:
-                    await self._log(s, "killsweep", "error", f"通杀分析失败: {res['error']}",
+                    await self._log(s, "killsweep", "error", f"通杀分析失败: {err}",
                                     level="warn", finding_id=finding_id)
             return
 
@@ -2736,36 +3674,56 @@ class TaskRunner:
                 "vuln_type": finding_dict["vuln_type"],
                 "vuln_title": finding_dict["title"],
                 "status": "verified" if res.get("verified") else "candidate",
-                "evidence": "通杀 Hunter 实打验证站点" if res.get("verified") else "通杀 Hunter 圈定候选",
+                "evidence": "通杀实打验证站点" if res.get("verified") else "通杀圈定候选",
                 "dedup_key": hashlib.md5(
                     f"killsweep|{vhost}|{finding_dict['vuln_type'].lower()}|{finding_dict['title']}".encode()
                 ).hexdigest(),
             }]
         async with SessionLocal() as session:
-            # 产品指纹去重：同款系统同类洞已分析过则跳过（保留首条）
+            row = await self._killsweep_row_for_finding(session, finding_id)
+            if not row:
+                row = Killsweep(
+                    task_id=task_id, origin_finding_id=finding_id,
+                    product_key=f"pending:{finding_id}",
+                    status="analyzing",
+                )
+                session.add(row)
+                await session.flush()
+            # 产品指纹去重：同款系统已有别的完成记录则本条标 done+说明，不另插一行。
             exists = (await session.execute(
-                select(Killsweep).where(Killsweep.task_id == task_id, Killsweep.product_key == pkey)
+                select(Killsweep).where(
+                    Killsweep.task_id == task_id,
+                    Killsweep.product_key == pkey,
+                    Killsweep.id != row.id,
+                )
             )).scalar_one_or_none()
+            row.product_name = res.get("product_name", "") or row.product_name
+            row.vuln_type = finding_dict["vuln_type"]
+            row.vuln_summary = finding_dict["title"]
+            row.fofa_query = res.get("fofa_query", "")
+            row.fingerprint = res.get("fingerprint", "")
+            row.asset_count = res.get("asset_count", 0)
+            row.edu_count = res.get("edu_count", 0)
+            row.is_killsweep = bool(res.get("is_killsweep", False))
+            row.confidence = res.get("confidence", "")
+            row.verified_url = res.get("verified_url", "")
+            row.verified = bool(res.get("verified", False))
+            row.affected_table = affected_table
+            row.updated_at = _now()
             if exists:
+                row.status = "done"
+                row.notes = (
+                    f"同款产品已分析过，跳过：{res.get('product_name', '')}\n"
+                    f"{(res.get('notes') or '').strip()}"
+                ).strip()
+                await session.commit()
                 await self._log(session, "killsweep", "dedup",
                                 f"同款产品已分析过，跳过：{res.get('product_name','')}",
                                 finding_id=finding_id)
                 return
-            try:
-                async with session.begin_nested():
-                    session.add(Killsweep(
-                        task_id=task_id, origin_finding_id=finding_id, product_key=pkey,
-                        product_name=res.get("product_name", ""), vuln_type=finding_dict["vuln_type"],
-                        vuln_summary=finding_dict["title"], fofa_query=res.get("fofa_query", ""),
-                        fingerprint=res.get("fingerprint", ""), asset_count=res.get("asset_count", 0),
-                        edu_count=res.get("edu_count", 0), is_killsweep=res.get("is_killsweep", False),
-                        confidence=res.get("confidence", ""), verified_url=res.get("verified_url", ""),
-                        verified=res.get("verified", False), affected_table=affected_table,
-                        notes=res.get("notes", ""),
-                        status="done",
-                    ))
-            except IntegrityError:
-                return  # 并发撞唯一索引，跳过
+            row.product_key = pkey or f"pending:{finding_id}"
+            row.notes = res.get("notes", "")
+            row.status = "done"
 
             # 判定可通杀 + 实证验证成功 → 把那个同款站点入挖掘队列出货
             enq = ""
@@ -2773,7 +3731,46 @@ class TaskRunner:
                 added = await self._enqueue_killsweep_target(
                     session, task_id, res["verified_url"], origin_host)
                 enq = "；已将验证成功的同款站点入队出货" if added else ""
-            await session.commit()
+            try:
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                row = await self._killsweep_row_for_finding(session, finding_id)
+                if not row:
+                    return
+                row.product_name = res.get("product_name", "") or row.product_name
+                row.vuln_type = finding_dict["vuln_type"]
+                row.vuln_summary = finding_dict["title"]
+                row.fofa_query = res.get("fofa_query", "")
+                row.fingerprint = res.get("fingerprint", "")
+                row.asset_count = res.get("asset_count", 0)
+                row.edu_count = res.get("edu_count", 0)
+                row.is_killsweep = bool(res.get("is_killsweep", False))
+                row.confidence = res.get("confidence", "")
+                row.verified_url = res.get("verified_url", "")
+                row.verified = bool(res.get("verified", False))
+                row.affected_table = affected_table
+                row.product_key = f"pending:{finding_id}"
+                row.status = "done"
+                row.notes = (
+                    f"{(res.get('notes') or '').strip()}\n"
+                    "[产品指纹与已有记录冲突，已保留本条源漏洞分析]"
+                ).strip()
+                row.updated_at = _now()
+                if res.get("is_killsweep") and res.get("verified") and res.get("verified_url"):
+                    await self._enqueue_killsweep_target(
+                        session, task_id, res["verified_url"], origin_host)
+                await session.commit()
+                await self._log(
+                    session, "killsweep", "killsweep_done",
+                    f"通杀分析「{res.get('product_name','')}」: "
+                    f"{'可通杀' if res.get('is_killsweep') else '不可通杀'} "
+                    f"(全网{res.get('asset_count',0)}/教育{res.get('edu_count',0)})"
+                    "；产品指纹冲突已降级保留",
+                    finding_id=finding_id, is_killsweep=res.get("is_killsweep"),
+                    asset_count=res.get("asset_count", 0),
+                )
+                return
             await self._log(session, "killsweep", "killsweep_done",
                             f"通杀分析「{res.get('product_name','')}」: "
                             f"{'可通杀' if res.get('is_killsweep') else '不可通杀'} "
@@ -2786,6 +3783,11 @@ class TaskRunner:
         """把通杀验证成功的同款站点作为新目标入队（host 去重；拉高优先级）。"""
         host = collector.normalize_host(url)
         if not host or host == collector.normalize_host(origin):
+            return False
+        from app.urlnorm import is_unusable_host
+        if is_unusable_host(url) or is_unusable_host(host):
+            return False
+        if prefilter.is_sensitive_host(host) or prefilter.is_sensitive_host(url):
             return False
         exists = (await session.execute(
             select(Target).where(Target.task_id == task_id, Target.host == host)
@@ -2825,6 +3827,7 @@ class TaskRunner:
             self._escalation_inflight.discard(finding_id)
             self._escalation_tasks.pop(finding_id, None)
             self._escalation_cancel_events.pop(finding_id, None)
+            self._live_escalations.pop(finding_id, None)
 
     async def _run_escalation_inner(self, task_id: str, finding_id: str, orig_severity: str) -> None:
         from app.agents.escalate import EscalateHunter
@@ -2844,13 +3847,43 @@ class TaskRunner:
                 "kill_chain": f.kill_chain, "severity": orig_severity,
             }
 
-        llm = _llm_for_task(await self._get_task(task_id))
+        llm = _llm_for_task(
+            await self._get_task(task_id),
+            on_provider_failure=self._provider_failure_callback(
+                loop, "escalation", finding_id=finding_id
+            ),
+        )
         cancel_event = threading.Event()
         self._escalation_cancel_events[finding_id] = cancel_event
+        self._live_escalations[finding_id] = {
+            "finding_id": finding_id,
+            "target_id": target_id,
+            "title": finding_dict.get("title") or "",
+            "severity": orig_severity,
+            "action": "扩大危害启动中…",
+            "started_at": _now_iso(),
+        }
 
         def emit(kind: str, data: dict):
+            st = self._live_escalations.get(finding_id)
+            if st is not None:
+                if kind == "escalate_http":
+                    st["action"] = f"HTTP {data.get('url', '')}"[:160]
+                elif kind == "escalate_shell":
+                    st["action"] = f"$ {data.get('command', '')}"[:160]
+                elif kind == "escalate_session":
+                    st["action"] = "会话态更新"
+                elif kind == "escalate_done":
+                    st["action"] = f"升级完成: {data.get('severity', '')}"
+                elif kind == "escalate_abandon":
+                    st["action"] = f"放弃: {(data.get('reason') or '')[:100]}"
+                elif kind == "escalate_error":
+                    st["action"] = f"异常: {(data.get('error') or '')[:100]}"
+                elif kind == "escalate_start":
+                    st["action"] = "扩大危害进行中…"
             asyncio.run_coroutine_threadsafe(
-                bus.publish(task_id, {"agent": "escalation", "kind": kind, "finding_id": finding_id, **data}),
+                bus.publish(task_id, {"agent": "escalation", "kind": kind, "finding_id": finding_id,
+                                      "ts": _now_iso(), **data}),
                 loop,
             )
 
@@ -2961,6 +3994,8 @@ class TaskRunner:
                         kill_chain=finding_payload["kill_chain"],
                         self_check={},
                         dedup_key=new_key, status="pending_review",
+                        llm_model=getattr(origin, "llm_model", "") or "",
+                        llm_base_url=getattr(origin, "llm_base_url", "") or "",
                     ))
                 await session.commit()
             except IntegrityError:
@@ -2988,6 +4023,40 @@ class OrchestratorManager:
     def get_runner(self, task_id: str) -> "TaskRunner | None":
         return self._runners.get(task_id)
 
+    async def skip_target(self, task_id: str, target_id: str,
+                          reason: str = "用户手动删除该目标") -> dict:
+        """删除/跳过某任务下的一个目标。任务在运行→交给 runner（会取消在跑 worker）；
+        任务已暂停/停止（无活跃 runner）→ 直接改 DB 状态即可（无 worker 需取消）。"""
+        runner = self.get_runner(task_id)
+        if runner is not None:
+            return await runner.skip_target(target_id, reason)
+        async with SessionLocal() as session:
+            tgt = await session.get(Target, target_id)
+            if not tgt or tgt.task_id != task_id:
+                return {"ok": False, "error": "目标不存在或不属于该任务"}
+            host = tgt.host or tgt.url or target_id
+            tgt.status = "skipped"
+            tgt.verdict = "user_skipped"
+            tgt.assigned_worker = ""
+            tgt.heartbeat_at = None
+            tgt.dead_reason = (reason or "用户手动删除")[:300]
+            tgt.last_error = ""
+            await session.commit()
+        return {"ok": True, "target_id": target_id, "host": host}
+
+    def inject_directive(self, task_id: str, target_id: str, directive: str) -> dict:
+        runner = self.get_runner(task_id)
+        if runner is None:
+            return {"ok": False, "error": "任务未在运行"}
+        return runner.inject_directive(target_id, directive)
+
+    def cancel_escalation(self, task_id: str, finding_id: str,
+                          reason: str = "用户取消扩大危害") -> dict:
+        runner = self.get_runner(task_id)
+        if runner is None:
+            return {"ok": False, "error": "任务未在运行"}
+        return runner.cancel_escalation(finding_id, reason)
+
     def diagnostic_snapshot(self) -> dict:
         return {
             "runner_count": len(self._runners),
@@ -3007,7 +4076,7 @@ class OrchestratorManager:
         }
 
     async def trigger_killsweep(self, task_id: str, finding_id: str) -> bool:
-        """人工复审通过后触发通杀 Hunter。
+        """触发通杀 Hunter（复审通过或通杀列手动重启）。
 
         任务即使当前不在 running，也允许做一次离线通杀分析；这里创建轻量 runner
         只承载该后台任务，不自动启动主挖掘循环。
@@ -3017,7 +4086,7 @@ class OrchestratorManager:
             runner = TaskRunner(task_id)
             # 离线通杀也挂到 manager，后续 stop/pause 才能统一取消它。
             self._runners[task_id] = runner
-        return runner.trigger_killsweep(task_id, finding_id)
+        return await runner.trigger_killsweep(task_id, finding_id)
 
     async def ensure_running(self, task_id: str) -> None:
         existing_task = self._tasks.get(task_id)
@@ -3035,12 +4104,23 @@ class OrchestratorManager:
     async def stop(self, task_id: str) -> None:
         runner = self._runners.pop(task_id, None)
         if runner:
-            await runner.stop()
+            try:
+                await runner.stop()
+            except Exception:
+                logger.exception("runner stop failed task=%s", task_id)
         t = self._tasks.pop(task_id, None)
-        if t:
+        if not t:
+            return
+        if not t.done():
             t.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await t
+        try:
+            await t
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            # 主循环已经带着异常结束时，再 await 会把那个异常抛回停止接口。
+            # 状态在此之前已经写成 stopped，这里不能再变成 500。
+            logger.warning("runner task already failed task=%s", task_id, exc_info=True)
 
     async def pause(self, task_id: str) -> None:
         runner = self._runners.get(task_id)

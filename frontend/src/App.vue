@@ -1,25 +1,129 @@
 <script setup>
-import { ref, onMounted } from "vue";
+import { ref, onMounted, onUnmounted } from "vue";
 import { useRoute } from "vue-router";
-import { authRoleRef, loadAuthRole } from "./api.js";
-
+import {
+  api,
+  applyAccessToken,
+  authReadyRef,
+  authRoleRef,
+  cancelTokenModal,
+  loadAuthRole,
+  submitTokenModal,
+} from "./api.js";
+import { applyUi, commitDefaultThemeGen, loadUiPrefs, markUiMigrated, peekDefaultThemeGen, prefsFromApi, prefsToApi, saveUiPrefs, uiNeedsMigrate } from "./uiTheme.js";
 const route = useRoute();
-const theme = ref("dark");
+const KEEP_ALIVE_VIEWS = [
+  "TasksView",
+  "VulnsView",
+  "IntelView",
+  "HardTargetsView",
+  "RuntimeLogsView",
+];
 
-function applyTheme(t) {
-  theme.value = t;
-  document.documentElement.setAttribute("data-theme", t);
-  localStorage.setItem("ah-theme", t);
+const theme = ref("light");
+const showTokenModal = ref(false);
+const tokenInput = ref("");
+const tokenModalReason = ref("switch");
+const toastMsg = ref("");
+
+async function applyTheme(t) {
+  const prefs = saveUiPrefs({ ...loadUiPrefs(), theme: t });
+  theme.value = prefs.theme;
+  await applyUi(prefs);
+  api.updateSettings({ ui: prefsToApi(prefs) }).catch(() => {});
+}
+
+async function hydrateUiFromServer() {
+  try {
+    const s = await api.getSettings();
+    const remote = s.ui || {};
+    if (!remote.saved && uiNeedsMigrate()) {
+      const local = commitDefaultThemeGen(loadUiPrefs());
+      await api.updateSettings({ ui: prefsToApi(local) });
+      markUiMigrated();
+      await applyUi(saveUiPrefs(local));
+      theme.value = local.theme;
+      return;
+    }
+    markUiMigrated();
+    const incoming = prefsFromApi(remote);
+    const prefs = saveUiPrefs(commitDefaultThemeGen(incoming));
+    await applyUi(prefs);
+    theme.value = prefs.theme;
+    if (prefs.theme !== incoming.theme) {
+      api.updateSettings({ ui: prefsToApi(prefs) }).catch(() => {});
+    }
+  } catch {
+    const prefs = await applyUi(saveUiPrefs(commitDefaultThemeGen(loadUiPrefs())));
+    theme.value = prefs.theme;
+  }
 }
 function toggleTheme() { applyTheme(theme.value === "dark" ? "light" : "dark"); }
 
+function onUiChanged(e) {
+  if (e.detail?.theme) theme.value = e.detail.theme;
+}
+
+function toast(m, ms = 2600) {
+  toastMsg.value = m;
+  setTimeout(() => { if (toastMsg.value === m) toastMsg.value = ""; }, ms);
+}
+
+function openTokenDialog(reason = "switch") {
+  tokenModalReason.value = reason;
+  tokenInput.value = "";
+  showTokenModal.value = true;
+}
+
+async function confirmToken() {
+  const raw = tokenInput.value.trim();
+  if (!raw) {
+    toast("请输入令牌");
+    return;
+  }
+  showTokenModal.value = false;
+  tokenInput.value = "";
+  submitTokenModal(raw);
+  const result = await applyAccessToken(raw);
+  if (result.ok) {
+    toast(result.role === "full" ? "已切换为全权限令牌"
+      : result.role === "observer" ? "已切换为观摩令牌" : "已切换为只读令牌");
+    window.dispatchEvent(new CustomEvent("autohunter-token-changed"));
+  } else {
+    toast("令牌无效，请检查后重试");
+  }
+}
+
+function closeTokenModal() {
+  showTokenModal.value = false;
+  tokenInput.value = "";
+  cancelTokenModal();
+}
+
+function onOpenTokenModal(e) {
+  openTokenDialog(e.detail?.reason || "auth");
+}
+
+function changeToken() {
+  openTokenDialog("switch");
+}
+
 onMounted(async () => {
-  applyTheme(localStorage.getItem("ah-theme") || "dark");
+  const prefs = await applyUi(peekDefaultThemeGen(loadUiPrefs()));
+  theme.value = prefs.theme;
+  window.addEventListener("autohunter-open-token-modal", onOpenTokenModal);
+  window.addEventListener("ah-ui-changed", onUiChanged);
   await loadAuthRole();
+  await hydrateUiFromServer();
+});
+onUnmounted(() => {
+  window.removeEventListener("autohunter-open-token-modal", onOpenTokenModal);
+  window.removeEventListener("ah-ui-changed", onUiChanged);
 });
 </script>
 
 <template>
+  <div id="ah-wallpaper" class="ah-wallpaper" aria-hidden="true"></div>
   <header class="topbar">
     <div class="topbar-row">
       <div class="brand">
@@ -66,7 +170,11 @@ onMounted(async () => {
     </nav>
   </header>
   <main>
-    <router-view />
+    <router-view v-slot="{ Component }">
+      <keep-alive :include="KEEP_ALIVE_VIEWS" :max="6">
+        <component :is="Component" />
+      </keep-alive>
+    </router-view>
   </main>
 
   <footer class="app-credit" aria-label="品牌">
@@ -99,6 +207,27 @@ onMounted(async () => {
       <span class="bottom-nav-label">主题</span>
     </button>
   </nav>
+
+  <div v-if="showTokenModal" class="token-modal-backdrop">
+    <div class="token-modal" role="dialog" aria-labelledby="token-modal-title">
+      <h3 id="token-modal-title">{{ tokenModalReason === "auth" ? "输入访问令牌" : "更换访问令牌" }}</h3>
+      <p class="token-modal-hint">全权限与只读令牌均可输入；手机端请在此输入，勿使用系统弹窗。</p>
+      <input
+        v-model="tokenInput"
+        class="token-modal-input"
+        type="text"
+        autocomplete="off"
+        placeholder="粘贴令牌"
+        @keyup.enter="confirmToken"
+      />
+      <div class="token-modal-actions">
+        <button class="ghost" @click="closeTokenModal">取消</button>
+        <button class="primary" @click="confirmToken">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <div v-if="toastMsg" class="toast app-toast">{{ toastMsg }}</div>
 </template>
 
 <style scoped>

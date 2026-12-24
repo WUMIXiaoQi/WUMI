@@ -10,4 +10,5 @@ Modifications include the WUMI unified hub, dual-mode doctrine,
 pre-delivery acceptance checks, traffic observation, stateful resume,
 frontier re-testing, enterprise harness and stability improvements.
 
-See LICENSE and LICENSE-ARTEX for license terms.
+AutoHunter is licensed under the Apache License, Version 2.0.
+See the LICENSE and LICENSE-ARTEX files in the project root for license terms.

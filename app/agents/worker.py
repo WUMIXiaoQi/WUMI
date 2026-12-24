@@ -18,10 +18,14 @@ from pydantic import ValidationError
 
 from app.agents.history import compact_messages
 from app.agents.prompts import is_enterprise_src, normalize_worker_prompt_version, worker_system_prompt
+from app.agents.backdoor_proof import weak_backdoor_block_reason
+from app.agents.edu_scope import edu_bombing_block_reason
+from app.agents.write_proof import HARMLESS_PROTOCOL, weak_write_block_reason
 from app.agents import auth_bootstrap
 from app.config import worker_config
+from app.tools.cookie_manager import CookieHub
 from app import dedup
-from app.llm.client import LLMClient
+from app.llm.client import LLMClient, LLMError, llm_error_event_fields
 from app.schemas import Finding, Verdict, WorkerResult
 from app.tools.executor import ToolExecutor
 from app.tools.schemas import (
@@ -43,6 +47,13 @@ _WORKER_STATIC_PREFIX = (
     "下一条是目标/情报。只打当前目标；确认无攻击面才快速 finish。工具按信号开放，JS 线索再用 analyze_javascript。"
 )
 
+# LLM 调用失败时，worker 内软重试次数（清粘性后换端点/同端点再试），耗尽才整轮收尾回队。
+_WORKER_LLM_SOFT_RETRIES = int(os.environ.get("WORKER_LLM_SOFT_RETRIES", "3"))
+_WORKER_LLM_SOFT_RETRY_KINDS = {
+    "rate_limit", "timeout", "network", "upstream", "provider_cooldown",
+    "blocked", "unknown", "quota",
+}
+
 
 class Worker:
     def __init__(
@@ -57,23 +68,34 @@ class Worker:
         src_type: str = "edusrc",
         fofa_key: str = "",
         fofa_base_url: str = "",
+        engine: str = "fofa",
         prompt_version: str | None = None,
+        src_rules: str = "",
+        pop_directive: Optional[Callable[[], Optional[str]]] = None,
+        task_id: str = "",
     ):
         self.target = target
+        self.task_id = task_id or ""
         self.llm = llm or LLMClient()
         self.cancel_event = cancel_event or threading.Event()
         self.src_type = src_type
         self._enterprise = is_enterprise_src(src_type)
+        self.src_rules = src_rules or ""
         self.prompt_version = normalize_worker_prompt_version(prompt_version or worker_config.prompt_version)
         self.executor = ToolExecutor(
             target, cancel_event=self.cancel_event,
             enterprise=self._enterprise, fofa_key=fofa_key, fofa_base_url=fofa_base_url,
+            engine=engine, task_id=self.task_id,
         )
+        self._cookie_hub = CookieHub(self.task_id, target)
+        self.executor._cookie_hub = self._cookie_hub
         self.findings: list[Finding] = []
         self.on_event = on_event or (lambda kind, data: None)
         self._finished: Optional[dict] = None
         # 审核打回的定向深挖任务：{directive, vuln_type, original_title, original_summary}
         self.deepen_context = deepen_context or None
+        # 人工 mid-run 指令：编排层按轮次弹出一条，注入下一轮 user 消息。
+        self.pop_directive = pop_directive
         # 资产情报：候选归属学校/org/title，供 worker 核实并写进报告 owner
         self.target_meta = target_meta or {}
         # WUMI：task/target 标识用于 true resume / facts / traffic / traces
@@ -94,6 +116,7 @@ class Worker:
         self._js_tool_enabled = self._initial_js_tool_enabled()
         self._js_signal_seen = self._js_tool_enabled
         self._tool_counts: dict[str, int] = {}
+        self._http_urls: list[str] = []
         self._last_js_analysis_round = 0
         self._post_js_validation_count = 0
         # worker 主动上报的可复用情报（纯内存收集，由编排层 async 统一落全局情报库）
@@ -157,7 +180,7 @@ class Worker:
         if title:
             lines.append(f"- 站点标题：{title}")
         if source == "killsweep":
-            lines.append("- 来源：通杀验证目标（已由通杀 Hunter 找到同款系统并验证过 1 个点）")
+            lines.append("- 来源：通杀验证目标（已由通杀分析找到同款系统并验证过 1 个点）")
             if priority_reason:
                 lines.append(f"- 通杀上下文：{priority_reason}")
             lines.append("注意：你只负责把当前站点的实际漏洞证据打出来，不要围绕该产品继续做通杀扩散判断。")
@@ -173,11 +196,57 @@ class Worker:
         return auth_bootstrap.user_auth_prompt_block(ctx, attempt)
 
     def _bootstrap_user_auth(self) -> None:
-        """启动时确定性使用用户凭据：注入 Cookie/Bearer 或尝试账密登录，并 emit 反馈。"""
+        """启动时：全局 Cookie 优先，否则用用户凭据登录；失败则后续 http 自动重登。"""
         ctx = (self.target_meta or {}).get("user_auth") or (self.target_meta or {}).get("auth_context")
-        if not ctx:
+        if not isinstance(ctx, dict):
+            ctx = None
+        hub = self._cookie_hub
+        if ctx:
+            hub.remember_from_auth_context(ctx)
+        elif hub.creds().get("username") and hub.creds().get("password"):
+            stored = hub.creds()
+            ctx = {
+                "matched": True,
+                "kinds": ["password"],
+                "username": stored.get("username") or "",
+                "password": stored.get("password") or "",
+                "login_url": stored.get("login_url") or "",
+                "matched_by": "shared",
+                "binding_target": "全局会话",
+            }
+            self.target_meta["user_auth"] = ctx
+            self.target_meta["auth_context"] = ctx
+        hub.bootstrapping = True
+        result = None
+        login_base = auth_bootstrap.login_origin(self.target) or self.target
+        try:
+            if hub.apply(self.executor):
+                names = sorted(getattr(self.executor, "_session_cookies", {}).keys())[:30]
+                headers = sorted(getattr(self.executor, "_session_headers", {}).keys())[:20]
+                result = auth_bootstrap.AuthAttemptResult(
+                    used=True, matched=True, status="injected",
+                    kinds=["cookie"], matched_by="shared", binding_target="全局会话",
+                    reason="复用本站全局 Cookie",
+                    cookie_names=names, header_names=headers,
+                )
+            if result is None and ctx:
+                with hub.login_turn() as action:
+                    if action == "reuse" and hub.apply(self.executor):
+                        names = sorted(getattr(self.executor, "_session_cookies", {}).keys())[:30]
+                        result = auth_bootstrap.AuthAttemptResult(
+                            used=True, matched=True, status="injected",
+                            kinds=["cookie"], matched_by="shared", binding_target="全局会话",
+                            reason="复用本站全局 Cookie",
+                            cookie_names=names,
+                        )
+                    else:
+                        result = auth_bootstrap.bootstrap_auth(self.executor, ctx, login_base)
+                        if result.status in ("injected", "login_ok"):
+                            hub.ingest(self.executor, status=result.status)
+        finally:
+            hub.bootstrapping = False
+        if result is None:
             return
-        result = auth_bootstrap.bootstrap_auth(self.executor, ctx, self.target)
         payload = result.as_event()
         self.target_meta["auth_attempt"] = payload
         self._emit(
@@ -200,11 +269,16 @@ class Worker:
 
     def _creds_block(self) -> str:
         """泄露凭证情报：搜集阶段查到的该域已泄露账号密码（已过滤打分）。"""
+        ctx = (self.target_meta or {}).get("user_auth") or (self.target_meta or {}).get("auth_context")
+        if auth_bootstrap.has_login_material(ctx):
+            return ""
+        if self._cookie_hub.creds().get("username"):
+            return ""
         creds = (self.target_meta or {}).get("leaked_creds") or []
         if not creds:
             return ""
         lines = [
-            "# 泄露凭证情报（来自全网 stealer 日志库，搜集阶段已过滤打分）",
+            "# 泄露凭证情报（搜集阶段已过滤打分）",
             "以下账密按可用概率排序；它们只是深挖入场券，不是漏洞本身。",
         ]
         for c in creds[:12]:
@@ -297,6 +371,13 @@ class Worker:
             return None, err
 
     def run(self) -> WorkerResult:
+        # 部分单测用 Worker.__new__ 绕过 __init__：补齐 WUMI 融合层属性默认值
+        if not hasattr(self, "_wumi_task_id"):
+            self._wumi_task_id = ""
+        if not hasattr(self, "_wumi_target_id"):
+            self._wumi_target_id = ""
+        if not hasattr(self, "_wumi_deepen_count"):
+            self._wumi_deepen_count = 0
         # 用户凭据：在任何 LLM 轮次前强制尝试，结果写进 target_meta 供 prompt 与看板。
         try:
             self._bootstrap_user_auth()
@@ -304,6 +385,9 @@ class Worker:
             self._emit("auth_status", used=True, matched=True, status="login_fail",
                        kinds=[], reason=f"凭据启动异常: {type(e).__name__}: {e}"[:300],
                        message=f"凭据启动异常: {e}")
+
+        # 上一轮 LLM 中断留下的进度：笔记 + 会话态先恢复，再开挖
+        self._restore_interrupt_progress()
 
         if self.deepen_context:
             user_content = self._intel_block() + self._duplicate_block() + self._deepen_brief()
@@ -317,7 +401,7 @@ class Worker:
             )
             self._emit("worker_start", target=self.target, prompt_version=self.prompt_version)
         system_content = (
-            worker_system_prompt(self.src_type, self.prompt_version)
+            worker_system_prompt(self.src_type, self.prompt_version, src_rules=getattr(self, "src_rules", ""))
             + "\n\n" + prompt_blocks.worker_discipline_block()
             + "\n\n" + prompt_blocks.tool_hints_block()
         )
@@ -344,6 +428,8 @@ class Worker:
 
         rounds = 0
         no_tool_rounds = 0
+        # auto 兼容模式下，检测到「哑模型」(全程零工具)时只自愈切一次提示词模拟，避免反复切
+        tool_compat_selfheal_tried = False
         consecutive_failures = 0
         consecutive_blocked = 0
         consecutive_arg_errors = 0
@@ -361,6 +447,7 @@ class Worker:
                     messages[0]["content"] = system_content
                 rounds = int(_saved.get("rounds") or 0)
                 self._emit("worker_resumed", target=self.target, rounds=rounds, history=len(messages))
+        consecutive_llm_failures = 0
         # 按 src_type 取预算：企业模式给更大深挖空间（110/60），edu 走量沿用 90/45。
         max_rounds, soft_rounds = self._route_rounds(*worker_config.rounds_for(self.src_type))
         if rounds > 0:
@@ -371,6 +458,25 @@ class Worker:
             if self.cancel_event.is_set():
                 self._save_resume_state(resume_key, messages, rounds)
                 return self._cancelled_result(rounds)
+            # 人工实时指令：在开新一轮 LLM 前注入，优先于自主打法。
+            # 用 getattr：部分单测用 Worker.__new__ 绕过 __init__。
+            directive = ""
+            pop_directive = getattr(self, "pop_directive", None)
+            if pop_directive:
+                try:
+                    directive = (pop_directive() or "").strip()
+                except Exception:
+                    directive = ""
+            if directive:
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "# 人工实时指令（优先执行）\n"
+                        f"{directive}\n\n"
+                        "请按上述指令调整本轮打法，继续调用工具验证或 finish。"
+                    ),
+                })
+                self._emit("worker_directive", round=rounds + 1, text=directive[:500])
             rounds += 1
             try:
                 self._emit("llm_round_start", round=rounds)
@@ -404,6 +510,8 @@ class Worker:
                     send_messages, tools,
                     on_wait_save=lambda: self._save_resume_state(resume_key, messages, rounds),
                 )
+                if msg is not None:
+                    consecutive_llm_failures = 0
             except Exception as e:
                 msg, _llm_err = None, e
                 self._emit("llm_error", error=str(e))
@@ -411,10 +519,46 @@ class Worker:
                 self._save_resume_state(resume_key, messages, rounds)
                 return self._cancelled_result(rounds)
             if msg is None:
-                self._save_resume_state(resume_key, messages, rounds)
-                return WorkerResult(
-                    target=self.target, verdict=Verdict.error,
-                    findings=self.findings, rounds=rounds, error=f"LLM 调用失败: {_llm_err}",
+                e = _llm_err
+                fields = llm_error_event_fields(e) if e is not None else {}
+                failure_kind = e.kind if isinstance(e, LLMError) else ""
+                retry_after = e.retry_after if isinstance(e, LLMError) else 0
+                # 瞬时故障已由 _chat_with_recovery 原地等待恢复；其余错误（如端点池单点异常）再走软重试换端点
+                if (e is not None and not self._is_waitable_llm_error(e)
+                        and self._should_soft_retry_llm(e)
+                        and consecutive_llm_failures < _WORKER_LLM_SOFT_RETRIES):
+                    consecutive_llm_failures += 1
+                    clearer = getattr(self.llm, "clear_sticky_provider", None)
+                    if callable(clearer):
+                        clearer()
+                    wait_s = min(2 ** (consecutive_llm_failures - 1), 8)
+                    if retry_after:
+                        wait_s = max(wait_s, min(int(retry_after), 30))
+                    self._emit(
+                        "llm_soft_retry",
+                        round=rounds,
+                        attempt=consecutive_llm_failures,
+                        max_attempts=_WORKER_LLM_SOFT_RETRIES,
+                        failure_kind=failure_kind or "unknown",
+                        wait_seconds=wait_s,
+                        error=str(e)[:240],
+                        error_copy=fields.get("error_copy") or str(e),
+                        detail=fields.get("detail") or "",
+                        diagnostic=fields.get("diagnostic") or "",
+                    )
+                    # 不消耗轮次预算：基础设施抖动不应吃掉挖掘配额
+                    rounds = max(0, rounds - 1)
+                    if self.cancel_event.wait(wait_s):
+                        return self._cancelled_result(rounds)
+                    continue
+                err_text = str(e)
+                if not err_text.startswith("LLM"):
+                    err_text = f"LLM 调用失败：{err_text}"
+                return self._llm_interrupt_result(
+                    rounds=rounds,
+                    error=err_text,
+                    failure_kind=failure_kind,
+                    retry_after=retry_after,
                 )
 
             # 模型可能只回文本（思考），也可能带 tool_calls
@@ -449,8 +593,46 @@ class Worker:
 
             if not tool_calls:
                 no_tool_rounds += 1
+                # auto 自愈：全程一个工具都没调过 + 是 auto 兼容模式 → 疑似「接受 tools 但不真正
+                # 调工具」的哑模型。提前(第3轮)让 LLM 客户端把当前端点切成提示词模拟再给它机会，
+                # 而不是空转到第6轮才放弃、还要用户手动设 AUTOHUNTER_TOOL_COMPAT=prompt。
+                # getattr 防御：单测里 self.llm 可能是 mock，没有该方法。
+                if (not tool_compat_selfheal_tried
+                        and no_tool_rounds >= 3
+                        and sum(self._tool_counts.values()) == 0):
+                    switch = getattr(self.llm, "force_prompt_tools_current", None)
+                    if callable(switch) and switch():
+                        tool_compat_selfheal_tried = True
+                        no_tool_rounds = 0
+                        self._emit("tool_compat_switch", round=rounds,
+                                   detail="模型全程零工具，自动切提示词模拟工具调用重试")
+                        messages.append({"role": "user", "content": "（已切换为提示词模拟工具调用）请按工具协议继续调用工具，或 finish。"})
+                        continue
                 if no_tool_rounds >= 6:
-                    self._auto_finish("模型连续 6 轮没有调用工具或 finish，系统自动收敛。")
+                    # 两种情况分开说清楚，别再堆黑话：
+                    # ① 全程一个工具都没调过 → 是所选模型本身不会 function calling（哑模型）。
+                    #    注意：真·报错「不支持 tools」的已被 LLM 层自动切提示词模拟兜底，走不到这里；
+                    #    能走到这里说明模型没报错、返回正常，只是从不发起工具调用。
+                    # ② 之前调过工具、但最近连续 6 轮又不调也不 finish → 模型在原地绕圈，空转收尾。
+                    if sum(self._tool_counts.values()) == 0:
+                        if tool_compat_selfheal_tried:
+                            reason_msg = (
+                                "没挖成：当前模型不会调用工具，已自动尝试提示词模拟仍无效。"
+                                "请更换支持工具调用的模型(DeepSeek/GPT/Claude/通义/Kimi 等)。"
+                            )
+                        else:
+                            reason_msg = (
+                                "没挖成：当前模型不会调用工具(function calling)，连续 6 轮只回文字、不调工具，没法挖。"
+                                "不是目标站问题，也不是报错，是模型能力不够。"
+                                "解决：换个支持工具调用的模型(DeepSeek/GPT/Claude/通义/Kimi 等)，"
+                                "或在服务端设 AUTOHUNTER_TOOL_COMPAT=prompt 强制模拟。设置页「测试连接」可检测。"
+                            )
+                    else:
+                        reason_msg = (
+                            "自动收尾：模型连续 6 轮既不调工具也不结束(finish)，在原地绕圈，已收尾。"
+                            "可重试或换更强的模型。"
+                        )
+                    self._auto_finish(reason_msg, "model_behavior")
                     break
                 # 没有工具调用也没结束，提醒模型继续或收尾
                 messages.append({"role": "user", "content": "继续调用工具验证，或 finish。"})
@@ -528,7 +710,10 @@ class Worker:
                     consecutive_blocked = 0
                     continue
                 if consecutive_arg_errors >= 3:
-                    self._auto_finish("连续 3 次工具参数错误，模型未修正，系统自动收敛。")
+                    self._auto_finish(
+                        "连续 3 次工具参数错误，模型未修正，本轮未得到可靠结论。",
+                        "tool_argument",
+                    )
                     break
                 if consecutive_network_failures >= 3:
                     self._auto_finish("连续 3 次网络/超时失败，目标当前不可稳定验证，系统自动收敛。")
@@ -617,7 +802,10 @@ class Worker:
             findings=self.findings,
             summary=(self._finished or {}).get("summary", ""),
             rounds=rounds,
-            error=None if self._finished else f"达到最大轮数 {max_rounds} 未主动结束",
+            error=(self._finished or {}).get("error") or (
+                None if self._finished else f"达到最大轮数 {max_rounds} 未主动结束"
+            ),
+            failure_kind=(self._finished or {}).get("failure_kind", ""),
             deepen_lead=(self._finished or {}).get("deepen_lead", ""),
             reported_intel=self._reported_intel,
             reported_coverage=self._reported_coverage,
@@ -660,6 +848,107 @@ class Worker:
             summary="任务已被 pause/stop 控制面取消，结果由 orchestrator 丢弃。",
             rounds=rounds,
             error="worker cancelled by task control",
+            resume_context=self._build_resume_context(rounds),
+        )
+
+    @staticmethod
+    def _should_soft_retry_llm(exc: BaseException) -> bool:
+        """限流/超时/网络/冷却/策略拦截等：同轮内再试（池模式会换端点）。"""
+        if isinstance(exc, LLMError):
+            return exc.kind in _WORKER_LLM_SOFT_RETRY_KINDS or not exc.kind
+        # 非 LLMError 的瞬时异常也给一次机会
+        text = str(exc).lower()
+        return any(k in text for k in ("timeout", "timed out", "connection", "network", "429", "rate"))
+
+    def _build_resume_context(self, rounds: int) -> dict:
+        snap = self.executor.export_resume_state()
+        notes = (snap.get("worker_notes") or "").strip()
+        cookies = snap.get("session_cookies") or {}
+        headers = snap.get("session_headers") or {}
+        has_progress = bool(notes or cookies or headers or self.findings or rounds >= 2)
+        if not has_progress:
+            return {}
+        directive_bits = [
+            "上一轮因 LLM 调用中断，请从已有进度继续，不要从头泛扫。",
+        ]
+        if notes:
+            directive_bits.append(f"工作笔记：\n{notes[:1500]}")
+        if cookies or headers:
+            directive_bits.append(
+                f"已恢复会话态（cookie {sorted(cookies.keys())}，鉴权头 {sorted(headers.keys())}），"
+                "优先用现有登录态继续深挖。"
+            )
+        if self.findings:
+            directive_bits.append(
+                f"本轮已提交 {len(self.findings)} 个漏洞，继续挖其它入口或 finish。"
+            )
+        return {
+            "directive": "\n".join(directive_bits)[:2000],
+            "worker_notes": notes[:4000],
+            "session_cookies": cookies,
+            "session_cookie_jar": snap.get("session_cookie_jar") or [],
+            "session_headers": headers,
+            "rounds_done": rounds,
+            "source": "llm_interrupt",
+            "original_summary": notes[:1000],
+        }
+
+    def _restore_interrupt_progress(self) -> None:
+        ctx = self.deepen_context or {}
+        if ctx.get("source") != "llm_interrupt" and not (
+            ctx.get("worker_notes") or ctx.get("session_cookies") or ctx.get("session_headers")
+        ):
+            return
+        notes = str(ctx.get("worker_notes") or "")
+        cookies = ctx.get("session_cookies") if isinstance(ctx.get("session_cookies"), dict) else {}
+        jar = ctx.get("session_cookie_jar") if isinstance(ctx.get("session_cookie_jar"), list) else []
+        headers = ctx.get("session_headers") if isinstance(ctx.get("session_headers"), dict) else {}
+        self.executor.restore_resume_state(
+            worker_notes=notes,
+            session_cookies=cookies,
+            session_headers=headers,
+            session_cookie_jar=jar,
+        )
+        if cookies or headers or jar:
+            try:
+                self._cookie_hub.ingest(self.executor, status="injected")
+            except Exception:
+                pass
+        self._emit(
+            "worker_resume",
+            notes_len=len(notes),
+            cookies=sorted(cookies.keys())[:20],
+            headers=sorted(headers.keys())[:20],
+            rounds_done=int(ctx.get("rounds_done") or 0),
+        )
+
+    def _llm_interrupt_result(
+        self,
+        *,
+        rounds: int,
+        error: str,
+        failure_kind: str,
+        retry_after: int,
+    ) -> WorkerResult:
+        resume = self._build_resume_context(rounds)
+        self._emit(
+            "llm_interrupt",
+            round=rounds,
+            failure_kind=failure_kind or "unknown",
+            has_resume=bool(resume),
+            findings=len(self.findings),
+            error=error[:240],
+        )
+        return WorkerResult(
+            target=self.target,
+            verdict=Verdict.error,
+            findings=self.findings,
+            summary="LLM 调用失败，已保存进度供回队续挖。" if resume else "",
+            rounds=rounds,
+            error=error,
+            failure_kind=failure_kind,
+            retry_after_seconds=int(retry_after or 0),
+            resume_context=resume,
         )
 
     def _deepen_brief(self) -> str:
@@ -667,6 +956,21 @@ class Worker:
         directive = ctx.get("directive", "").strip()
         original = ctx.get("original_title", "") or ctx.get("vuln_type", "")
         summary = (ctx.get("original_summary", "") or "").strip()
+        if ctx.get("source") == "llm_interrupt":
+            parts = [
+                f"目标：{self.target}",
+                "",
+                "⚡ 这是一次【断点续挖】：上一轮 LLM 中断，会话态与工作笔记已恢复。",
+            ]
+            if summary:
+                parts.append(f"已有进度摘要：{summary[:800]}")
+            parts += [
+                "",
+                f"👉 继续任务：{directive or '从已有笔记与登录态接着打，不要重新泛扫。'}",
+                "",
+                "要求：直接接上进度验证/深挖；打穿就 submit_finding；确认无增量就 finish。",
+            ]
+            return "\n".join(parts)
         parts = [
             f"目标：{self.target}",
             "",
@@ -705,6 +1009,9 @@ class Worker:
                     "若没有明确攻击面就 finish(verdict=no_vuln)。",
                 )
             self._emit("tool_http", round=rnd, url=url, method=args.get("method", "GET"))
+            self._http_urls.append(url)
+            if len(self._http_urls) > 80:
+                self._http_urls = self._http_urls[-80:]
             self._maybe_enable_js_tool(url, "worker 主动请求 JS 资源")
             result = self.executor.http_request(
                 url=url,
@@ -712,7 +1019,10 @@ class Worker:
                 headers=args.get("headers"),
                 data=args.get("data"),
                 json_body=args.get("json_body"),
+                files=args.get("files"),
                 follow_redirects=args.get("follow_redirects", False),
+                confirm_destructive=args.get("confirm_destructive", False),
+                confirm_reason=args.get("confirm_reason") or "",
             )
             if not self._js_tool_enabled and isinstance(result, dict):
                 headers = result.get("response_headers") if isinstance(result.get("response_headers"), dict) else {}
@@ -769,13 +1079,26 @@ class Worker:
                     ),
                 }
             self._emit("tool_shell", round=rnd, command=command[:200])
-            return self.executor.run_shell(command, timeout=args.get("timeout"))
+            return self.executor.run_shell(
+                command,
+                timeout=args.get("timeout"),
+                confirm_destructive=args.get("confirm_destructive", False),
+                confirm_reason=args.get("confirm_reason") or "",
+            )
 
         if name == "decode_transform":
             self._mark_tool_used(name, rnd)
             value = args.get("value") or ""
             self._emit("tool_decode", round=rnd, mode=args.get("mode", "auto"), value_len=len(str(value)))
             return self.executor.decode_transform(value=value, mode=args.get("mode", "auto"))
+
+        if name == "eval_javascript":
+            self._mark_tool_used(name, rnd)
+            code = args.get("code") or ""
+            if not str(code).strip():
+                return self._tool_arg_error("eval_javascript", "code", "必须传要执行的 JS，结果 console.log 出来。")
+            self._emit("tool_eval_js", round=rnd, code_len=len(str(code)))
+            return self.executor.eval_javascript(code=code, timeout=args.get("timeout", 8))
 
         if name == "suggest_waf_bypass":
             self._mark_tool_used(name, rnd)
@@ -819,6 +1142,20 @@ class Worker:
             self._mark_tool_used(name, rnd)
             return self.executor.update_notes(notes=args.get("notes", ""))
 
+        if name == "rotate_proxy":
+            self._mark_tool_used(name, rnd)
+            reason = (args.get("reason") or "").strip()
+            self._emit("tool_rotate_proxy", round=rnd, reason=reason[:200])
+            result = self.executor.rotate_proxy_tool(reason=reason)
+            if isinstance(result, dict):
+                self._emit(
+                    "proxy_rotated",
+                    round=rnd,
+                    proxy=str(result.get("proxy_label") or result.get("proxy") or ""),
+                    remaining=result.get("remaining"),
+                )
+            return result
+
         if name == "report_intel":
             self._mark_tool_used(name, rnd)
             return self._report_intel(args)
@@ -856,6 +1193,7 @@ class Worker:
                     str(x).strip() for x in (args.get("depends_on") or []) if str(x).strip()
                 ][:5] if isinstance(args.get("depends_on"), list) else [],
             }
+            self._report_provider_success()
             self._emit("worker_finish", verdict=self._finished["verdict"],
                        summary=self._finished["summary"][:300],
                        deepen_lead=self._finished["deepen_lead"][:300])
@@ -876,6 +1214,12 @@ class Worker:
             return ""
         if self.deepen_context:
             return ""
+        exposed = self._untested_exposed_endpoint()
+        if exposed:
+            return (
+                f"过早结束：搜集阶段已确认暴露端点 {exposed}，不能按纯前端静态站收尾。"
+                "先 GET 该路径验证是否真实开放，再决定是否无洞。"
+            )
         if self._js_signal_seen and not self._tool_counts.get("analyze_javascript"):
             return (
                 f"过早结束：已出现 JS/API/前端接口信号，但第 {rnd} 轮仍未调用 analyze_javascript。"
@@ -915,6 +1259,40 @@ class Worker:
             any(x in text for x in static_or_empty) and any(x in text for x in no_surface)
         )
 
+    def _exposed_endpoint_hints(self) -> list[str]:
+        text = "\n".join([
+            str((self.target_meta or {}).get("priority_reason") or ""),
+            str((self.target_meta or {}).get("playbook_block") or ""),
+            " ".join((self.target_meta or {}).get("playbook_route", {}).get("tags") or [])
+            if isinstance((self.target_meta or {}).get("playbook_route"), dict) else "",
+            self.target or "",
+        ])
+        found = re.findall(
+            r"(/druid(?:/index\.html)?|/actuator(?:/[a-z0-9._-]+)?|/nacos/?)",
+            text,
+            re.I,
+        )
+        out: list[str] = []
+        for item in found:
+            low = item.lower()
+            if low not in out:
+                out.append(low)
+        return out
+
+    def _untested_exposed_endpoint(self) -> str:
+        hints = self._exposed_endpoint_hints()
+        if not hints:
+            return ""
+        hit = " ".join(self._http_urls).lower()
+        for ep in hints:
+            token = ep.rstrip("/").split("/")[-1]
+            if token and token in hit:
+                continue
+            if ep in hit:
+                continue
+            return ep
+        return ""
+
     def _maybe_enable_js_tool(self, text: str, reason: str) -> bool:
         if self._js_tool_enabled:
             return False
@@ -948,7 +1326,7 @@ class Worker:
             if sc == 401:
                 return "401 未授权：需要登录态。若已 session_set 过，可能 session 过期了——重新登录或换凭证；若本就是测未授权，401 说明接口有鉴权，换个不需要登录的入口或测越权。"
             if sc == 403:
-                return "403 禁止：常见原因——路径不对(试目录爆破/换路径)、需要特定角色/IP、WAF 拦截(看响应体有无 WAF 特征，用 suggest_waf_bypass)、或缺少 CSRF token。换路径或换攻击面，别死磕同一个 403。"
+                return "403 禁止：常见原因——路径不对(试目录爆破/换路径)、需要特定角色/IP、WAF 拦截(看响应体有无 WAF 特征，用 suggest_waf_bypass)、或缺少 CSRF token。若判断是 WAF 封当前出口（整站持续拦截页、换路径和 payload 都无效）再调 rotate_proxy 后重试。普通 Forbidden 不要换 IP。"
             if sc == 404:
                 return "404 不存在：路径不对。从 JS/首页/接口文档里重新找正确路径，或试常见变体(/api/v1/、/api/v2/、大小写、尾斜杠)。"
             if sc in (500, 502, 503):
@@ -958,8 +1336,8 @@ class Worker:
                 return f"302 跳转到 {loc[:120]}：若是跳登录页说明需要登录态；若是跳 ticket/SSO 链，设 follow_redirects=true 跟完整个登录链。"
             if "timed out" in err.lower() or "timeout" in err.lower():
                 return "请求超时：目标可能慢或不可达。换更小范围的请求、加大 timeout、或确认目标是否在线；连续超时就 finish。"
-            if "connection" in err.lower() or "refused" in err.lower() or "unreachable" in err.lower():
-                return "连接失败：目标可能下线/防火墙拦截/端口未开放。确认目标可达性(换个端口/协议)；不可达就 finish(no_vuln)。"
+            if "connection" in err.lower() or "refused" in err.lower() or "unreachable" in err.lower() or "reset" in err.lower():
+                return "连接失败：常见是网关按扫描器 UA 掐 TCP，不是 WAF 拦截页。http_request 已默认 Chrome UA；若用 run_shell 的 httpx/curl，加浏览器 UA 再试一次。没有拦截页就不要 suggest_waf_bypass。仍不通再 finish。"
         if tool == "run_shell":
             rc = result.get("return_code")
             if rc and rc != 0:
@@ -972,10 +1350,47 @@ class Worker:
             return "参数格式错误：检查工具参数是否合法 JSON、必填字段是否齐全。对照工具 schema 修正后重试一次。"
         return ""
 
-    def _auto_finish(self, reason: str) -> None:
+    def _auto_finish(self, reason: str, failure_kind: str = "") -> None:
+        if failure_kind:
+            self._finished = {
+                "verdict": "error",
+                "summary": reason,
+                "error": reason,
+                "failure_kind": failure_kind,
+            }
+            self._report_provider_failure(reason, failure_kind)
+            self._emit(
+                "worker_auto_finish",
+                verdict="error",
+                failure_kind=failure_kind,
+                summary=reason[:300],
+                error=reason[:500],
+                error_copy=reason,
+            )
+            return
         verdict = "found" if self.findings else "no_vuln"
         self._finished = {"verdict": verdict, "summary": reason}
         self._emit("worker_auto_finish", verdict=verdict, summary=reason[:300])
+
+    def _report_provider_failure(self, reason: str, failure_kind: str) -> None:
+        if failure_kind not in {"model_behavior", "tool_argument"}:
+            return
+        reporter = getattr(self.llm, "report_current_provider_failure", None)
+        if not reporter:
+            return
+        try:
+            reporter(reason, kind=failure_kind)
+        except Exception as exc:
+            self._emit("provider_degrade_error", error=str(exc), failure_kind=failure_kind)
+
+    def _report_provider_success(self) -> None:
+        reporter = getattr(self.llm, "report_current_provider_success", None)
+        if not reporter:
+            return
+        try:
+            reporter()
+        except Exception as exc:
+            self._emit("provider_health_error", error=str(exc))
 
     @staticmethod
     def _tool_outcome(result: dict) -> str:
@@ -1162,6 +1577,27 @@ class Worker:
             self._emit("finding_invalid", errors=str(e))
             return {"ok": False, "error": f"Finding 校验失败，请修正后重新提交: {e}"}
 
+        if not self._enterprise:
+            bomb_block = edu_bombing_block_reason(finding)
+            if bomb_block:
+                self._emit("finding_out_of_scope", title=finding.title, reason=bomb_block[:200])
+                return {
+                    "ok": False,
+                    "kind": "out_of_scope",
+                    "submitted": False,
+                    "error": bomb_block,
+                }
+
+        backdoor_block = weak_backdoor_block_reason(finding)
+        if backdoor_block:
+            self._emit("finding_out_of_scope", title=finding.title, reason=backdoor_block[:200])
+            return {
+                "ok": False,
+                "kind": "out_of_scope",
+                "submitted": False,
+                "error": backdoor_block,
+            }
+
         evidence_block = self._weak_write_evidence_reason(finding)
         if evidence_block:
             self._emit("finding_needs_more_evidence", title=finding.title, reason=evidence_block[:200])
@@ -1171,9 +1607,7 @@ class Worker:
                 "submitted": False,
                 "error": evidence_block,
                 "guidance": (
-                    "不要把这条半成品提交给 reviewer。请继续找真实存在的对象 ID、列表/详情/查询接口，"
-                    "做 before/after 或响应差异验证；如果无法安全证明真实状态变化，调用 finish(verdict=no_vuln)，"
-                    "并在 deepen_lead 写清下一轮要沿哪个接口/ID 继续验证。"
+                    "不要把这条半成品提交给 reviewer。" + HARMLESS_PROTOCOL
                 ),
             }
 
@@ -1239,55 +1673,9 @@ class Worker:
     def _weak_write_evidence_reason(self, finding: Finding) -> str:
         """拦截 EduSRC 最常见半成品：写接口返回成功但影响 0 行。
 
-        这类 finding 会消耗 reviewer token，且大多被判 ignored。这里不终止 worker，
-        只把提交退回，要求继续找真实 ID/前后状态差异，或用 deepen_lead 交棒。
+        无害证法（哨兵闭环 / 鉴权对照 / 幂等回写 / 旁路回读）放行；
+        只拦「成功文案 + 零影响」且没有任何无害证据的半成品。
         """
         if self._enterprise:
             return ""
-        vuln_type = (finding.vuln_type or "").lower()
-        title_desc = "\n".join([
-            finding.title,
-            finding.target_url,
-            finding.description,
-            finding.poc,
-            finding.raw_request,
-            finding.raw_response,
-            finding.evidence.extracted_data_sample or "",
-            finding.evidence.notes or "",
-        ])
-        low = title_desc.lower()
-        if not any(marker in vuln_type for marker in ("unauthorized", "idor", "auth", "access", "越权", "未授权")):
-            return ""
-        write_markers = (
-            "updatedel", "delete", "remove", "update", "modify", "edit", "save",
-            "insert", "create", "del", "删除", "删", "修改", "更新", "写操作",
-        )
-        if not any(marker in low for marker in write_markers):
-            return ""
-        zero_effect_patterns = (
-            r'"data"\s*:\s*0\b',
-            r'"affected(?:rows)?"\s*:\s*0\b',
-            r'"row(?:s|count)?"\s*:\s*0\b',
-            r'"count"\s*:\s*0\b',
-            r"\b0\s+rows?\b",
-            r"影响\s*0",
-            r"0\s*行",
-            r"不存在",
-            r"未实证",
-            r"未证明",
-        )
-        if not any(re.search(pattern, low, re.IGNORECASE) for pattern in zero_effect_patterns):
-            return ""
-        positive_patterns = (
-            r'"data"\s*:\s*[1-9]\d*\b',
-            r'"affected(?:rows)?"\s*:\s*[1-9]\d*\b',
-            r"再次查询.*(不存在|消失|已删除|状态变化|已更新)",
-            r"(before|after|前后对比|状态变化|修改后查询|删除后查询)",
-            r"(真实存在的|已存在的)\s*(id|记录|对象)",
-        )
-        if any(re.search(pattern, low, re.IGNORECASE) for pattern in positive_patterns):
-            return ""
-        return (
-            "写/删/改接口证据不足：当前证据显示接口返回成功文案但影响为 0 或使用了不存在的对象，"
-            "只能证明接口可被调用，不能证明真实删除/修改了受限数据。"
-        )
+        return weak_write_block_reason(finding)

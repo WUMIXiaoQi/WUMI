@@ -11,22 +11,41 @@ import logging
 import os
 import signal
 import sys
-import time
 from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
-from fastapi.staticfiles import StaticFiles
 
-from app.api import findings, intel, runtime_logs, settings, stream, tasks, update, vulns, wumi as wumi_api
-from app.db.session import init_db
+from app.web_cache import HTML_CACHE, HashedAssetFiles
+
+from app.agent_runtime import (
+    AGENT_THREAD_POOL_SIZE,
+    ASSISTANT_MAX_CONCURRENCY,
+    COLLECTOR_IO_POOL_SIZE,
+    DEFAULT_THREAD_POOL_SIZE,
+    DETECTED_CPUS,
+    DETECTED_MEM_GIB,
+    ESCALATION_MAX_CONCURRENCY,
+    KILLSWEEP_MAX_CONCURRENCY,
+    REVIEW_MAX_CONCURRENCY,
+    WORKER_MAX_CONCURRENCY,
+)
+from app.api import backup, findings, intel, proxy, runtime_logs, settings, stream, tasks, update, vulns
+from app.api import assets as assets_api
+from app.api import wumi as wumi_api
+from app.backup import run_periodic_backup
+from app.db.session import init_db, run_periodic_wal_checkpoint
 from app.ds2api_proxy import ENABLED as DS2API_ENABLED, router as ds2api_router
 from app.orchestrator import manager
 from app.settings_service import init_settings_cache
+from app.proxy_service import init_proxy_cache
 from app.security import SECURITY_HEADERS, auth_enabled, protected_path, request_allowed, resolve_role, token_from_headers
 from app.waf import WAF_BLOCK_MODE, inspect_request, waf_headers
+from app.tmp_cleanup import run_periodic_tmp_cleanup
+from app.workdir_cleanup import run_periodic_cleanup
+from app.memory import run_periodic_memory_reclaim
 
 # Vite 构建产物目录（多阶段构建拷贝到此）
 WEB_DIR = Path(__file__).resolve().parent.parent / "web" / "dist"
@@ -103,13 +122,31 @@ async def _loop_lag_monitor() -> None:
 async def lifespan(app: FastAPI):
     _install_diagnostics(asyncio.get_running_loop())
     default_executor = ThreadPoolExecutor(
-        max_workers=int(os.environ.get("AUTOHUNTER_DEFAULT_THREAD_POOL_SIZE", "8")),
+        max_workers=DEFAULT_THREAD_POOL_SIZE,
         thread_name_prefix="ah-default",
     )
     asyncio.get_running_loop().set_default_executor(default_executor)
     lag_monitor = asyncio.create_task(_loop_lag_monitor())
+    cleanup_task = asyncio.create_task(run_periodic_cleanup())
+    tmp_cleanup_task = asyncio.create_task(run_periodic_tmp_cleanup())
+    memory_task = asyncio.create_task(run_periodic_memory_reclaim())
+    backup_task = asyncio.create_task(run_periodic_backup())
+    wal_task = asyncio.create_task(run_periodic_wal_checkpoint())
     await init_db()
     await init_settings_cache()
+    await init_proxy_cache()
+    DIAG_LOG.info(
+        "并发档: cpus=%.1f mem_gib=%.1f worker=%s review=%s killsweep=%s escalation=%s assistant=%s agent_pool=%s collector_io=%s",
+        DETECTED_CPUS,
+        DETECTED_MEM_GIB,
+        WORKER_MAX_CONCURRENCY,
+        REVIEW_MAX_CONCURRENCY,
+        KILLSWEEP_MAX_CONCURRENCY,
+        ESCALATION_MAX_CONCURRENCY,
+        ASSISTANT_MAX_CONCURRENCY,
+        AGENT_THREAD_POOL_SIZE,
+        COLLECTOR_IO_POOL_SIZE,
+    )
     # WUMI 融合层：初始化状态库（续跑/事实/轨迹/前沿）与流量录制库
     try:
         from app.wumi import state as wumi_state, traffic as wumi_traffic
@@ -131,10 +168,16 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         lag_monitor.cancel()
-        try:
-            await lag_monitor
-        except asyncio.CancelledError:
-            pass
+        cleanup_task.cancel()
+        tmp_cleanup_task.cancel()
+        memory_task.cancel()
+        backup_task.cancel()
+        wal_task.cancel()
+        for t in (lag_monitor, cleanup_task, tmp_cleanup_task, memory_task, backup_task, wal_task):
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
         await manager.shutdown()
         default_executor.shutdown(wait=False, cancel_futures=True)
 
@@ -144,6 +187,8 @@ app = FastAPI(title="WUMI 5.2 特别版", version="5.2", lifespan=lifespan)
 if DS2API_ENABLED:
     app.include_router(ds2api_router)
 app.include_router(settings.router)
+app.include_router(proxy.router)
+app.include_router(backup.router)
 
 
 @app.middleware("http")
@@ -185,6 +230,7 @@ app.include_router(stream.router)
 app.include_router(intel.router)
 app.include_router(runtime_logs.router)
 app.include_router(vulns.router)
+app.include_router(assets_api.router)
 app.include_router(update.router)
 app.include_router(wumi_api.router)
 
@@ -240,13 +286,13 @@ async def favicon_ico():
     return Response(content=FAVICON_SVG, media_type="image/svg+xml")
 
 
-# Vite 资源目录（/assets/*.js|css）
+# Vite 资源目录（/assets/*.js|css）。文件名带内容哈希，可长期缓存。
 if (WEB_DIR / "assets").exists():
-    app.mount("/assets", StaticFiles(directory=str(WEB_DIR / "assets")), name="assets")
+    app.mount("/assets", HashedAssetFiles(directory=str(WEB_DIR / "assets")), name="assets")
 
 
 @app.get("/")
 async def index():
     if INDEX_FILE.exists():
-        return FileResponse(str(INDEX_FILE))
+        return FileResponse(str(INDEX_FILE), headers={"Cache-Control": HTML_CACHE})
     return {"msg": "前端未构建，请运行 vite build 或使用 Docker 镜像"}

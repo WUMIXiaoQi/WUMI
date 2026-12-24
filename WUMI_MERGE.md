@@ -115,3 +115,43 @@ orchestrator
 
 - `python -m pytest -q tests`：78 项全部通过（新增：企业模式 Harness 注入 / 验收红线 / 命令守卫）。
 - `python -m compileall -q app run_wumi.py`：通过。
+
+
+---
+
+## 9. 2026-12-24 上游同步（AutoHunter 2a064fe → 1c12213）
+
+WUMI 5.2 特别版的 AutoHunter 基线原为 `2a064fe`（2026-07-21），本次以三方合并方式同步上游最新
+`1c12213`（2026-12-01，共 159 个提交），WUMI 融合层与双模式能力保持不变。
+
+### 来自上游的新能力
+
+- **LLM 端点池 / 协议适配**：多端点权重轮询、失败切换与分级冷却（`LLM_PROVIDER_MODE` / `LLM_PROVIDERS_JSON`）、
+  Anthropic Messages / OpenAI Chat 协议自动适配、forced tool_choice 与 max_tokens 兼容降级、
+  `LLM_EXTRA_HEADERS` 自定义请求头、无原生工具调用模型的提示词模拟。
+- **代理池**：任务级代理池配置与 WAF 封禁时自动换出口（`app/proxy_service.py`、`/api/proxy`）。
+- **备份与恢复**：设置页导出/导入备份（`app/backup.py`），可选打包工作目录。
+- **列表置顶**：任务 / 漏洞 / 资产列表置顶；**复审队列导出** Markdown / EduSRC JSON。
+- **LLM 中断续挖**：`resume_context` 保存工作笔记、会话态、已挖轮次，回队后继续（与 WUMI 真续跑互补）。
+- **其他稳定性**：`/tmp` 与工作目录自动清理、页面请求独立数据库连接、静态资源哈希长期缓存、
+  SQLite 读事务前移与 WAL 截断、黑洞 DNS/回环地址防护、5xx 冷却目标不占搜集水位等。
+- **前端**：外观偏好服务端持久化（`uiTheme.js`）、令牌输入弹窗、`keep-alive` 页面缓存、
+  任务页签与通杀列增强（WUMI 侧继续沿用「同类验证」文案）。
+
+### WUMI 融合层合并说明
+
+- 保留 WUMI 反溯源出口（`WUMI_ACTIVE_PROXY`）：代理池未启用时，持久 HTTP 客户端与 `run_shell`
+  子进程自动套用 opsec 代理（回环默认绕过）；代理池启用时优先代理池出口。
+- 保留 WUMI 流量录制（`wumi_traffic.record_exchange`）、LLM 超时原地等待恢复、进程级熔断、
+  WUMI 真续跑、前沿续测、否定复核、交付前自检、双模式准则注入与报告助手改稿能力。
+- 修复上游新增测试用 `Worker.__new__` 构造时的 WUMI 属性缺失（`_wumi_*` / `src_rules`）。
+- 修复 `app/fofa/client.py` 缺少 `import os` 的问题。
+- 重新构建 `web/dist`（Vite 5）。
+
+### 验证
+
+- `python -m pytest -q tests`：490 项通过；7 项失败均为上游 1c12213 在当前环境同样存在的既有失败
+  （`test_task_model_probe` ×2、`test_perf_hardening` ×2、`test_llm_cooldown_flow` ×2、`test_llm_provider_pool` ×1）。
+- `python tests/test_wumi_selftest.py`：通过（49 项能力 / 18 项工具）。
+- `python -m compileall -q app run_wumi.py`、`python run_wumi.py --check`：通过。
+- 本地启动 `uvicorn app.main:app` 冒烟：`/health`、`/api/about`、`/api/wumi/*` 均 200。

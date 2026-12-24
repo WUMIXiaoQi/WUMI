@@ -76,10 +76,6 @@ export function canWrite() {
   return authRoleRef.value === "full";
 }
 
-export function getAuthRole() {
-  return authRoleRef.value;
-}
-
 export async function loadAuthRole() {
   try {
     const res = await req("GET", "/api/auth/status");
@@ -160,20 +156,21 @@ async function req(method, url, body, retriedAuth = false, overrideToken = "") {
 
 /**
  * 消费一个 SSE 流式接口。onEvent 收到每个解析出的事件对象。
+ * signal 可选（AbortController），用于停止报告助手生成。
  * 返回 Promise，在流结束时 resolve。
  */
-async function streamSSE(url, body, onEvent, retriedAuth = false) {
+async function streamSSE(url, body, onEvent, retriedAuth = false, signal = null) {
   const headers = { "Content-Type": "application/json" };
   const token = apiToken();
   if (token) headers["X-Autohunter-Token"] = token;
-  const res = await fetch(base + url, { method: "POST", headers, body: JSON.stringify(body) });
+  const res = await fetch(base + url, { method: "POST", headers, body: JSON.stringify(body), signal });
 
   if (res.status === 401 && !retriedAuth) {
     const newToken = await openTokenModal("auth");
     if (newToken) {
       setApiToken(newToken);
       await loadAuthRole();
-      return streamSSE(url, body, onEvent, true);
+      return streamSSE(url, body, onEvent, true, signal);
     }
   }
   if (res.status === 403) throw new Error("当前访问级别不支持此操作");
@@ -213,6 +210,76 @@ function qs(params = {}) {
   return out ? `?${out}` : "";
 }
 
+async function proxyImport(text, file) {
+  const headers = {};
+  const token = apiToken();
+  if (token) headers["X-Autohunter-Token"] = token;
+  const body = new FormData();
+  if (text) body.append("text", text);
+  if (file) body.append("file", file, file.name || "proxies.txt");
+  const res = await fetch(base + "/api/proxy/import", { method: "POST", headers, body });
+  const resText = await res.text();
+  if (res.status === 403) throw new Error("只读令牌不允许此操作");
+  if (!res.ok) throw new Error(`${res.status} ${resText}`);
+  try { return JSON.parse(resText); } catch { throw new Error(resText || "导入失败"); }
+}
+
+async function downloadFile(method, url) {
+  const headers = {};
+  const token = apiToken();
+  if (token) headers["X-Autohunter-Token"] = token;
+  const res = await fetch(base + url, { method, headers });
+  if (res.status === 403) throw new Error("只读令牌不允许此操作");
+  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+  const blob = await res.blob();
+  let filename = "autohunter-backup.tar.gz";
+  const cd = res.headers.get("content-disposition") || "";
+  const star = cd.match(/filename\*=UTF-8''([^;]+)/i);
+  const plain = cd.match(/filename=\"?([^\";]+)\"?/i);
+  if (star) filename = decodeURIComponent(star[1]);
+  else if (plain) filename = plain[1];
+  const href = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = href;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(href), 2000);
+}
+
+async function uploadUiWallpaper(file) {
+  const headers = {};
+  const token = apiToken();
+  if (token) headers["X-Autohunter-Token"] = token;
+  const body = new FormData();
+  body.append("file", file, file.name || "wallpaper.jpg");
+  const res = await fetch(base + "/api/settings/ui/wallpaper", { method: "POST", headers, body });
+  const text = await res.text();
+  if (res.status === 403) throw new Error("只读令牌不允许此操作");
+  if (!res.ok) throw new Error(`${res.status} ${text}`);
+  try { return JSON.parse(text); }
+  catch { throw new Error(text || "上传失败"); }
+}
+
+async function uploadBackup(file, includeWork) {
+  const headers = {};
+  const token = apiToken();
+  if (token) headers["X-Autohunter-Token"] = token;
+  const body = new FormData();
+  body.append("file", file);
+  const res = await fetch(base + `/api/backup/restore${qs({ include_work: includeWork })}`, {
+    method: "POST",
+    headers,
+    body,
+  });
+  const text = await res.text();
+  if (res.status === 403) throw new Error("只读令牌不允许此操作");
+  if (!res.ok) throw new Error(`${res.status} ${text}`);
+  try { return JSON.parse(text); }
+  catch { return { ok: true, message: text }; }
+}
+
 export const api = {
   listTasks: () => req("GET", "/api/tasks"),
   createTask: (data) => req("POST", "/api/tasks", data),
@@ -220,30 +287,68 @@ export const api = {
   updateTask: (id, data) => req("PATCH", `/api/tasks/${id}`, data),
   // 删除任务：必须带 full 凭证（作为二次身份校验，独立于当前登录凭证）。
   deleteTask: (id, token) => req("DELETE", `/api/tasks/${id}`, undefined, false, sanitizeToken(token)),
-  board: (id) => req("GET", `/api/tasks/${id}/board`),
+  board: (id, opts = {}) => req("GET", `/api/tasks/${id}/board${qs(opts)}`),
   hardTargets: (status, q, opts = {}) => req("GET", `/api/tasks/hard-targets${qs({ status, q, ...opts })}`),
   start: (id) => req("POST", `/api/tasks/${id}/start`),
   pause: (id) => req("POST", `/api/tasks/${id}/pause`),
   stop: (id) => req("POST", `/api/tasks/${id}/stop`),
-  results: (id, conf, q) => req("GET", `/api/tasks/${id}/results${qs({ confidence: conf, q })}`),
-  reviewQueue: (id, q) => req("GET", `/api/tasks/${id}/review-queue${qs({ q })}`),
+  // 任务置顶：单条 / 批量，仅 full 令牌可写（后端中间件拦 observer/readonly）。
+  taskTop: (id, isTop) => req("PATCH", `/api/tasks/${id}/top`, { is_top: !!isTop }),
+  taskBatchTop: (ids, isTop) => req("PATCH", "/api/tasks/batch/top", { ids, is_top: !!isTop }),
+  // 第三参 opts 可选（compact/limit/offset）；缺省与旧调用完全一致：裸 list、全字段。
+  reviewQueue: (id, q, opts = {}) =>
+    req("GET", `/api/tasks/${id}/review-queue${qs({ q, ...opts })}`),
   submitList: (id, submitted, q, opts = {}) =>
     req("GET", `/api/tasks/${id}/submit-list${qs({ submitted, q, ...opts })}`),
-  rejectedList: (id, q) => req("GET", `/api/tasks/${id}/rejected${qs({ q })}`),
+  rejectedList: (id, q, opts = {}) =>
+    req("GET", `/api/tasks/${id}/rejected${qs({ q, ...opts })}`),
   archivedList: (id, q, opts = {}) => req("GET", `/api/tasks/${id}/archived${qs({ q, ...opts })}`),
   restoreArchived: (id) => req("POST", `/api/results/${id}/restore`),
+  hostsSummary: (taskId) => req("GET", `/api/tasks/${taskId}/hosts/summary`),
+  listTaskHosts: (taskId, opts = {}) =>
+    req("GET", `/api/tasks/${taskId}/hosts${qs(opts)}`),
+  skipTarget: (taskId, targetId) => req("POST", `/api/tasks/${taskId}/targets/${targetId}/skip`),
+  targetTrace: (taskId, targetId, limit = 200) =>
+    req("GET", `/api/tasks/${taskId}/targets/${targetId}/trace${qs({ limit })}`),
+  injectDirective: (taskId, targetId, directive) =>
+    req("POST", `/api/tasks/${taskId}/targets/${targetId}/directive`, { directive }),
+  cancelEscalation: (taskId, findingId) =>
+    req("POST", `/api/tasks/${taskId}/escalations/${findingId}/cancel`),
   killsweeps: (id, q) => req("GET", `/api/tasks/${id}/killsweeps${qs({ q })}`),
   invalidateKillsweep: (taskId, killsweepId, reason) =>
     req("POST", `/api/tasks/${taskId}/killsweeps/${killsweepId}/invalidate`, { reason }),
-  finding: (id) => req("GET", `/api/findings/${id}`),
-  reportAssistant: (id, message) => req("POST", `/api/findings/${id}/assistant`, { message }),
-  reportAssistantStream: (id, message, onEvent) =>
-    streamSSE(`/api/findings/${id}/assistant/stream`, { message }, onEvent),
+  retryKillsweep: (taskId, killsweepId) =>
+    req("POST", `/api/tasks/${taskId}/killsweeps/${killsweepId}/retry`),
+  finding: (id, opts = {}) => req("GET", `/api/findings/${id}${qs(opts)}`),
+  reportAssistantStream: (id, message, onEvent, signal) =>
+    streamSSE(`/api/findings/${id}/assistant/stream`, { message }, onEvent, false, signal),
   userReview: (id, data) => req("PATCH", `/api/results/${id}`, data),
   deepen: (id, directive) => req("POST", `/api/results/${id}/deepen`, { directive }),
   getSettings: () => req("GET", "/api/settings"),
+  providerHealth: () => req("GET", "/api/settings/provider-health"),
   updateSettings: (data) => req("PUT", "/api/settings", data),
-  listModels: (base_url, api_key) => req("POST", "/api/settings/models", { base_url, api_key }),
+  listModels: (base_url, api_key, extra = {}) => req(
+    "POST",
+    "/api/settings/models",
+    typeof base_url === "object" ? base_url : { base_url, api_key, ...extra }
+  ),
+  taskModels: (id, data) => req("POST", `/api/tasks/${id}/models`, data),
+  testLLM: (data) => req("POST", "/api/settings/test-llm", data),
+  // 工作目录管理
+  workdirStats: () => req("GET", "/api/settings/workdir/stats"),
+  workdirCleanup: (retentionDays) =>
+    req("POST", `/api/settings/workdir/cleanup${qs({ retention_days: retentionDays, dry_run: false })}`),
+  tmpCleanup: (retentionDays) =>
+    req("POST", `/api/settings/workdir/tmp-cleanup${qs({ retention_days: retentionDays, dry_run: false })}`),
+  backupStatus: () => req("GET", "/api/backup/status"),
+  backupSnapshot: () => req("POST", "/api/backup/snapshot"),
+  downloadBackupExport: (includeWork = false) =>
+    downloadFile("POST", `/api/backup/export${qs({ include_work: includeWork })}`),
+  downloadBackupSnapshot: (name) =>
+    downloadFile("GET", `/api/backup/snapshots/${encodeURIComponent(name)}`),
+  restoreBackup: (file, includeWork = false) => uploadBackup(file, includeWork),
+  uploadUiWallpaper: (file) => uploadUiWallpaper(file),
+  deleteUiWallpaper: () => req("DELETE", "/api/settings/ui/wallpaper"),
   // 全局情报库
   intelStats: () => req("GET", "/api/intel/stats"),
   intelList: (kind, confidence, q, limit) =>
@@ -256,10 +361,22 @@ export const api = {
   vulnStats: () => req("GET", "/api/vulns/stats"),
   vulns: (submitted, severity, q, opts = {}) =>
     req("GET", `/api/vulns${qs({ submitted, severity, q, ...opts })}`),
+  vulnTop: (id, is_top) => req("PATCH", `/api/vulns/${id}/top`, { is_top }),
+  vulnBatchTop: (ids, is_top) => req("PATCH", `/api/vulns/batch/top`, { ids, is_top }),
+  // 全局资产（硬骨头库）置顶
+  assetTop: (id, is_top) => req("PATCH", `/api/assets/${id}/top`, { is_top }),
+  assetBatchTop: (ids, is_top) => req("PATCH", `/api/assets/batch/top`, { ids, is_top }),
   // 全局运行异常日志
   runtimeLogStats: () => req("GET", "/api/runtime-logs/stats"),
   runtimeLogs: (level, agent, q, opts = {}) =>
     req("GET", `/api/runtime-logs${qs({ level, agent, q, ...opts })}`),
+  proxyList: () => req("GET", "/api/proxy"),
+  proxyAdd: (data) => req("POST", "/api/proxy", data),
+  proxyUpdate: (id, data) => req("PUT", `/api/proxy/${encodeURIComponent(id)}`, data),
+  proxyDelete: (id) => req("DELETE", `/api/proxy/${encodeURIComponent(id)}`),
+  proxyImport: (text, file) => proxyImport(text, file),
+  proxyTest: (data) => req("POST", "/api/proxy/test", data),
+  proxyToggle: (enabled) => req("PUT", "/api/proxy/toggle", { enabled }),
   // 一键更新
   checkUpdate: () => req("GET", "/api/update/check"),
   runUpdate: () => req("POST", "/api/update/run"),

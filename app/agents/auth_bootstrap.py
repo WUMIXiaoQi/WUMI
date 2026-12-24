@@ -14,6 +14,12 @@ from urllib.parse import urljoin, urlparse
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+(\S+)")
 _AUTH_HEADER_RE = re.compile(r"(?i)^\s*Authorization\s*:\s*(.+)$", re.M)
 _COOKIE_HEADER_RE = re.compile(r"(?i)^\s*Cookie\s*:\s*(.+)$", re.M)
+_HEADER_LINE_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9-]{0,63})\s*:\s*(\S.*?)\s*$")
+# 这些头由 Cookie/Authorization 字段或传输层自己管，用户自定义头不能覆盖。
+_RESERVED_HEADERS = frozenset({
+    "host", "content-length", "transfer-encoding", "connection", "cookie",
+    "authorization", "content-type", "te", "trailer", "upgrade",
+})
 _USER_PASS_LINE = re.compile(
     r"(?i)(?:用户名|账号|帐号|账户|username|user)\s*[:=：]\s*(\S+).{0,40}?"
     r"(?:密码|password|passwd|pwd)\s*[:=：]\s*(\S+)"
@@ -24,6 +30,20 @@ _KV_COOKIE = re.compile(r"^[A-Za-z0-9_.\-]+=\S+")
 
 def _strip(s: Any) -> str:
     return str(s or "").strip()
+
+
+def parse_extra_headers(text: str) -> dict[str, str]:
+    """解析「一行一个 Name: value」。Cookie / Authorization 走各自字段，不从这里进。"""
+    out: dict[str, str] = {}
+    for line in str(text or "").splitlines():
+        m = _HEADER_LINE_RE.match(line)
+        if not m:
+            continue
+        name, value = m.group(1).strip(), m.group(2).strip()
+        if not value or name.lower() in _RESERVED_HEADERS:
+            continue
+        out[name] = value[:4096]
+    return out
 
 
 def parse_cookie_string(raw: str) -> dict[str, str]:
@@ -54,6 +74,8 @@ def normalize_binding(raw: dict | None) -> dict[str, Any]:
     login_url = _strip(src.get("login_url"))
     note = _strip(src.get("note"))
     blob = _strip(src.get("raw"))
+    extra_headers = parse_extra_headers(_strip(src.get("headers")))
+    extra_headers.update(parse_extra_headers(blob))
 
     cookies: dict[str, str] = {}
     headers: dict[str, str] = {}
@@ -87,12 +109,16 @@ def normalize_binding(raw: dict | None) -> dict[str, Any]:
         if not re.match(r"(?i)^Bearer\s+", authorization) and not re.match(r"(?i)^\w+\s+", authorization):
             authorization = f"Bearer {authorization}"
         headers["Authorization"] = authorization
+    for name, value in extra_headers.items():
+        headers.setdefault(name, value)
 
     kinds: list[str] = []
     if cookies:
         kinds.append("cookie")
     if headers.get("Authorization"):
         kinds.append("bearer")
+    if any(name.lower() != "authorization" for name in headers):
+        kinds.append("header")
     if username and password:
         kinds.append("password")
 
@@ -102,6 +128,7 @@ def normalize_binding(raw: dict | None) -> dict[str, Any]:
         "password": password,
         "cookie": cookie,
         "authorization": authorization,
+        "headers_text": _strip(src.get("headers")),
         "login_url": login_url,
         "note": note,
         "cookies": cookies,
@@ -127,6 +154,15 @@ def has_any_bindings(raw_list: Any) -> bool:
     return bool(normalize_bindings(raw_list))
 
 
+def has_login_material(auth_context: dict | None) -> bool:
+    ctx = dict(auth_context or {})
+    if ctx.get("username") and ctx.get("password"):
+        return True
+    if ctx.get("cookies") or ctx.get("headers"):
+        return True
+    return bool(ctx.get("kinds"))
+
+
 # ---- 匹配 ----
 
 def _norm_url(u: str) -> str:
@@ -142,28 +178,33 @@ def _norm_url(u: str) -> str:
 
 
 def _host_of(u: str) -> str:
+    from app.urlnorm import ensure_scheme, safe_hostname
     u = _strip(u)
     if not u:
         return ""
     if "://" not in u and "/" not in u:
-        return u.lower().split(":")[0]
-    p = urlparse(u if "://" in u else "http://" + u)
-    return (p.hostname or "").lower()
+        # 裸 IPv6(2001:db8::1) 与带括号 IPv6([2001:db8::1]/[..]:8080) 都不能按 ':' 切
+        # （会截断成第一段 '[2001'）；统一走 urlnorm ensure_scheme+safe_hostname 取主机名。
+        return safe_hostname(ensure_scheme(u)) or u.lower()
+    return safe_hostname(u)
 
 
 def _hostport_of(u: str) -> str:
+    from app.urlnorm import is_bare_ipv6, safe_port, safe_urlparse
     u = _strip(u)
     if not u:
         return ""
     if "://" not in u and "/" not in u:
         return u.lower()
-    p = urlparse(u if "://" in u else "http://" + u)
+    p = safe_urlparse(u)
     host = (p.hostname or "").lower()
     if not host:
         return ""
-    if p.port:
-        return f"{host}:{p.port}"
-    return host
+    disp = f"[{host}]" if is_bare_ipv6(host) else host
+    port = safe_port(p)
+    if port:
+        return f"{disp}:{port}"
+    return disp
 
 
 @dataclass
@@ -312,7 +353,25 @@ class AuthAttemptResult:
         return self.as_event()
 
 
-_LOGIN_PATHS = ("/login", "/user/login", "/admin/login", "/account/login", "/signin")
+_LOGIN_PATHS = (
+    "/login", "/user/login", "/admin/login", "/account/login", "/signin",
+    "/cas/login", "/auth/login",
+)
+_NON_LOGIN_PATH = re.compile(
+    r"(?i)/(?:druid|actuator|nacos|\.env|\.git|swagger|api-docs|heapdump|metrics|webjars)(?:/|$|\.)"
+)
+
+
+def login_origin(url: str) -> str:
+    """登录只打站点根，不把 /druid /actuator 当登录页。"""
+    raw = _strip(url)
+    if not raw:
+        return ""
+    from app.urlnorm import ensure_scheme, safe_urlparse
+    p = safe_urlparse(ensure_scheme(raw))
+    if not p.netloc:
+        return ensure_scheme(raw)
+    return f"{p.scheme or 'http'}://{p.netloc}"
 
 
 def bootstrap_auth(executor: Any, auth_context: dict | None, base_url: str) -> AuthAttemptResult:
@@ -342,6 +401,8 @@ def bootstrap_auth(executor: Any, auth_context: dict | None, base_url: str) -> A
             kinds.append("cookie")
         if headers.get("Authorization"):
             kinds.append("bearer")
+        if any(str(k).lower() != "authorization" for k in headers):
+            kinds.append("header")
         if username and password:
             kinds.append("password")
 
@@ -373,8 +434,10 @@ def bootstrap_auth(executor: Any, auth_context: dict | None, base_url: str) -> A
             header_names=sorted(headers.keys()) or list(getattr(executor, "_session_headers", {}).keys())[:20],
         )
 
-    # 3) 账密登录
-    login_res = try_user_login(executor, base_url, username, password, login_url)
+    # 3) 账密登录：始终打站点根，避免单站协作把 /druid 当登录页
+    login_res = try_user_login(
+        executor, login_origin(base_url) or base_url, username, password, login_url,
+    )
     status = "login_ok" if login_res.get("ok") else "login_fail"
     return AuthAttemptResult(
         used=True, matched=True, status=status, kinds=kinds,
@@ -396,14 +459,18 @@ def try_user_login(
     base = _strip(base_url)
     if not base:
         return {"ok": False, "reason": "无目标 URL"}
-    if "://" not in base:
-        base = "http://" + base
-    origin = f"{urlparse(base).scheme}://{urlparse(base).netloc}"
+    from app.urlnorm import ensure_scheme, safe_urlparse
+    base = ensure_scheme(base)  # 裸合法 IPv6 补方括号(http://[2001:db8::1])，避免登录候选 URL 非法
+    origin = login_origin(base) or base
+    _p = safe_urlparse(base)
+    path = _p.path or "/"
 
     candidates: list[str] = []
     if login_url:
         candidates.append(login_url if "://" in login_url else urljoin(origin + "/", login_url.lstrip("/")))
-    candidates.append(base)
+    if not _NON_LOGIN_PATH.search(path):
+        candidates.append(origin if path in ("", "/") else base)
+    candidates.append(origin)
     for p in _LOGIN_PATHS:
         candidates.append(urljoin(origin + "/", p.lstrip("/")))
 
@@ -413,6 +480,13 @@ def try_user_login(
         if page_url in seen:
             continue
         seen.add(page_url)
+        try:
+            from app.urlnorm import safe_urlparse as _sup
+            cand_path = _sup(page_url).path or ""
+        except Exception:
+            cand_path = urlparse(page_url).path or ""
+        if _NON_LOGIN_PATH.search(cand_path):
+            continue
         get_r = executor.http_request(page_url, method="GET", follow_redirects=True, timeout=15)
         if not get_r.get("ok"):
             last_reason = f"打开登录页失败: {get_r.get('error') or get_r.get('status_code')}"
@@ -540,15 +614,16 @@ def format_auth_status_message(result: AuthAttemptResult | dict) -> str:
     status = d.get("status") or "?"
     bind = d.get("binding_target") or "-"
     reason = d.get("reason") or ""
+    via = "全局会话" if d.get("matched_by") == "shared" else f"绑定 {bind}"
     if status == "unused":
         return f"凭据未使用：{reason or '未匹配本目标'}"
     if status == "injected":
         names = ",".join(d.get("cookie_names") or d.get("header_names") or []) or kinds
-        return f"凭据[{kinds}] → 绑定 {bind} → 已注入 {names}"
+        return f"凭据[{kinds}] → {via} → 已注入 {names}"
     if status == "login_ok":
-        return f"凭据[{kinds}] → 绑定 {bind} → 登录成功：{reason}"
+        return f"凭据[{kinds}] → {via} → 登录成功：{reason}"
     if status == "login_fail":
-        return f"凭据[{kinds}] → 绑定 {bind} → 登录失败：{reason}"
+        return f"凭据[{kinds}] → {via} → 登录失败：{reason}"
     return f"凭据[{kinds}] → {status}：{reason}"
 
 

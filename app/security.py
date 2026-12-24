@@ -36,7 +36,7 @@ SECURITY_HEADERS = {
         "default-src 'self'; "
         "script-src 'self'; "
         "style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data:; "
+        "img-src 'self' data: https: http:; "
         "connect-src 'self' ws: wss:; "
         "base-uri 'self'; "
         "frame-ancestors 'none'; "
@@ -114,11 +114,6 @@ def resolve_role(token: str | None) -> str | None:
     if observer and t and hmac.compare_digest(t, observer):
         return "observer"
     return None
-
-
-def valid_token(token: str | None) -> bool:
-    """任意有效令牌（含只读/观摩）。"""
-    return resolve_role(token) is not None
 
 
 def observer_path_allowed(path: str) -> bool:

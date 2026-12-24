@@ -1,5 +1,6 @@
 // 把 finding（含 review + 用户编辑覆盖）拼成标准 Markdown 报告
-const CONF = { confirmed: "确认", likely: "疑似", uncertain: "不确定" };
+// 信度标签单一真相：ReportDrawer 也 import 这份，避免"报告写疑似/抽屉写较可信"两处措辞打架。
+export const CONF = { confirmed: "确认", likely: "疑似", uncertain: "不确定" };
 const LEVEL_MAP = { "严重": "grave", "高危": "high", "中危": "medium", "低危": "low" };
 const CATEGORY_MAP = {
   "SQL注入漏洞": 1,
@@ -83,8 +84,9 @@ export function buildReportCoreMd(f) {
   const scope = eff(f, "affected_scope");
   const steps = eff(f, "steps") || [];
   const poc = eff(f, "poc");
-  // 归属单位：优先教育网离线库反查到的学校名
+  // 归属单位：优先 ip138 标记（高校/单位）> worker 判定的 owner
   const owner = (f.edu_school || "").trim() || f.owner || "-";
+  const proof = (f.owner_proof || "").trim();
 
   // 证据数据样本（worker 取样的小表格 / 工具输出 / 备注），有才渲染
   const ev = f.evidence || {};
@@ -113,7 +115,7 @@ export function buildReportCoreMd(f) {
 | **信度** | ${conf} |
 | **漏洞类型** | \`${f.vuln_type}\` |
 | **归属单位** | ${owner} |
-| **目标 URL** | ${f.target_url} |
+${proof ? `| **归属证明** | ${proof} |\n` : ""}| **目标 URL** | ${f.target_url} |
 
 ## 漏洞描述
 
@@ -156,7 +158,7 @@ ${chainBlock}`;
 
 export function buildEdusrcReportJson(f, content) {
   const categoryName = inferCategoryName(f);
-  // 归属单位：优先教育网离线库反查到的学校名 > worker 判定的 owner
+  // 归属单位：优先 ip138 标记 > worker 判定的 owner
   const eduSchool = (f.edu_school || "").trim();
   const owner = (eduSchool || f.owner || f.review?.user_edits?.owner || "").trim();
   const firmName = owner && owner !== "-" ? owner : "待填写单位";
