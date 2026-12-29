@@ -1034,7 +1034,21 @@ class TaskRunner:
 
         skipped_cooldown = 0
         eligible: list[Target] = []
-        dep_map = {t.id: t for t in all_targets}
+        # WUMI 串行链依赖判定：dep_map 只需 id -> status。
+        # 不能直接取 all_targets：need_cluster=False 时它未定义（UnboundLocalError），
+        # 且 need_cluster=True 时其中的在途/历史是精简列 Row，没有 .id。
+        dep_map = {str(t.id): t.status for t in candidates}
+        wanted = {
+            str(d) for t in candidates if t.depends_on for d in (t.depends_on or []) if d
+        }
+        wanted -= dep_map.keys()
+        if wanted:
+            dep_rows = (await session.execute(
+                select(Target.id, Target.status).where(
+                    Target.task_id == self.task_id, Target.id.in_(wanted)
+                )
+            )).all()
+            dep_map.update({str(r.id): r.status for r in dep_rows})
         for target in candidates:
             if self._llm_provider_retry_after.get(target.id, 0) > now:
                 continue
@@ -1044,7 +1058,7 @@ class TaskRunner:
                 dep_ids = [str(x) for x in (target.depends_on or []) if x]
                 dep_pending = [
                     d for d in dep_ids
-                    if d in dep_map and dep_map[d].status in ("queued", "assigned", "scanning")
+                    if d in dep_map and dep_map[d] in ("queued", "assigned", "scanning")
                 ]
                 if dep_pending:
                     continue
